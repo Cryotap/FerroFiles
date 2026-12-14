@@ -49,6 +49,13 @@ Install the APK and grant "All files access".
 - Optional dual pane from the menu: side by side in landscape, stacked in portrait.
 - "What is using space?" lists folders by size.
 - Archives open like folders; extraction goes into the archive's own folder.
+- Music plays inside the app, one song after another, and carries on in the background with
+  notification, lock screen and headset controls.
+- Videos play full screen with seek, previous/next and rotate. Which formats work depends on
+  the phone's own decoders.
+- FerroFiles is offered when another app asks you to choose a file, and when you open music,
+  video or an archive. Apps that only use Android's built-in document picker will still show that.
+- Light and dark themes follow the phone.
 
 The APK is signed with a temporary debug key that changes between builds, so uninstall the old
 one before installing a newer one. Set up your own signing key before publishing it.

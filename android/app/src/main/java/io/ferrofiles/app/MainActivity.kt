@@ -8,11 +8,14 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.InsetDrawable
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
@@ -54,7 +58,7 @@ sealed class Screen {
     class Archive(val file: File, val inside: String, val entries: List<Entry>) : Screen()
 }
 
-private class Holder(val icon: TextView, val picture: ImageView, val name: TextView, val detail: TextView)
+private class Holder(val icon: ImageView, val picture: ImageView, val name: TextView, val detail: TextView)
 
 /** Everything that differs between the two halves of the dual view. */
 private class Pane {
@@ -71,7 +75,7 @@ private class Pane {
 }
 
 /** The screen. All file and archive work is done by the Rust program in libfz.so. */
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
     private lateinit var root: File
     private lateinit var engine: Engine
     private lateinit var bin: File
@@ -104,6 +108,12 @@ class MainActivity : Activity() {
     private var hidden = false
 
     private lateinit var header: TextView
+    private lateinit var subheader: TextView
+    private lateinit var palette: Palette
+    private val chips = mutableListOf<Pair<File?, TextView>>()
+
+    // Set when another app asked us to choose a file for it.
+    private var picking = false
     private lateinit var searchBox: EditText
     private lateinit var panesBox: LinearLayout
     private lateinit var status: LinearLayout
@@ -113,6 +123,19 @@ class MainActivity : Activity() {
     private lateinit var actions: LinearLayout
 
     private val main = Handler(Looper.getMainLooper())
+
+    // The bar that controls the music player.
+    private var seeking = false
+    private lateinit var playerBar: LinearLayout
+    private lateinit var playerName: TextView
+    private lateinit var playButton: ImageView
+    private lateinit var seek: SeekBar
+    private val tick = object : Runnable {
+        override fun run() {
+            showPlayer()
+            main.postDelayed(this, 500)
+        }
+    }
     private val hideUndo = Runnable { undoRow.visibility = View.GONE }
     private val loader = Executors.newFixedThreadPool(2)
     private val pictures = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
@@ -129,15 +152,17 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         root = Environment.getExternalStorageDirectory()
+        palette = Palette(this)
+        picking = intent?.action == Intent.ACTION_GET_CONTENT
         panes[0].folder = state?.getString("folder")?.let(::File) ?: root
         panes[1].folder = state?.getString("folder2")?.let(::File) ?: root
         engine = Engine(applicationInfo.nativeLibraryDir + "/libfz.so", root.path)
         bin = File(root, ".FerroBin")
-        val prefs = getPreferences(Context.MODE_PRIVATE)
+        val prefs = getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
         sort = prefs.getString("sort", "name") ?: "name"
         descending = prefs.getBoolean("descending", false)
         hidden = prefs.getBoolean("hidden", false)
-        dual = prefs.getBoolean("dual", false)
+        dual = !picking && prefs.getBoolean("dual", false)
         setContentView(layout())
         arrange()
         panes.forEach { render(it) }
@@ -145,14 +170,36 @@ class MainActivity : Activity() {
         if (state == null) openShared(intent)
     }
 
-    private fun button(label: String, click: (View) -> Unit) = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-        text = label
-        isAllCaps = false
-        minWidth = dp(48)
-        minimumWidth = dp(48)
-        setPadding(dp(8), 0, dp(8), 0)
+    private fun label(value: String = "", size: Float = 14f, color: Int = palette.text, bold: Boolean = false) =
+        TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+
+    private fun iconButton(glyph: String, description: String, click: (View) -> Unit) = ImageView(this).apply {
+        setImageDrawable(Glyph(glyph, palette.text, dp(24)))
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = description
+        background = pressable(null, dp(24), palette)
+        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         setOnClickListener { click(it) }
     }
+
+    /** A rounded button with words on it. */
+    private fun pill(value: String, glyph: String?, filled: Boolean, click: (View) -> Unit): TextView =
+        label(value, 14f, if (filled) palette.onAccent else palette.text, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = pressable(rounded(if (filled) palette.accent else palette.surface, dp(22)), dp(22), palette)
+            if (glyph != null) {
+                setCompoundDrawablesWithIntrinsicBounds(Glyph(glyph, currentTextColor, dp(18)), null, null, null)
+                compoundDrawablePadding = dp(8)
+            }
+            setOnClickListener { click(it) }
+        }
 
     private fun row(vararg views: View) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
@@ -161,24 +208,49 @@ class MainActivity : Activity() {
 
     private fun wide() = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
 
+    private fun card(margin: Int = 12) = LinearLayout.LayoutParams(-1, -2).apply {
+        setMargins(dp(margin), dp(4), dp(margin), dp(4))
+    }
+
+    private fun tint(bar: ProgressBar) {
+        bar.progressTintList = ColorStateList.valueOf(palette.accent)
+        bar.indeterminateTintList = ColorStateList.valueOf(palette.accent)
+        if (bar is SeekBar) bar.thumbTintList = ColorStateList.valueOf(palette.accent)
+    }
+
     private fun layout(): View {
-        header = TextView(this).apply {
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
+        header = label("", 20f, palette.text, true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        subheader = label("", 12f, palette.muted).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
-            setPadding(dp(8), dp(12), dp(8), dp(12))
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), 0, dp(8), 0)
+            addView(header)
+            addView(subheader)
             setOnClickListener { goToPath() }
         }
-        val top = row(button("↑") { up() })
-        top.addView(header, wide())
-        top.addView(button("🔍") { toggleSearch() })
-        top.addView(button("⋮") { menu(it) })
+        val top = row(iconButton("back", "Up one folder") { up() })
+        top.setPadding(dp(4), dp(8), dp(4), dp(4))
+        top.addView(titles, wide())
+        top.addView(iconButton("search", "Search") { toggleSearch() })
+        top.addView(iconButton("more", "More options") { menu(it) })
 
         searchBox = EditText(this).apply {
-            hint = "Filter here, or press search to look in subfolders"
+            hint = "Search"
+            textSize = 15f
+            setTextColor(palette.text)
+            setHintTextColor(palette.muted)
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = rounded(palette.surface, dp(24))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setCompoundDrawablesWithIntrinsicBounds(Glyph("search", palette.muted, dp(20)), null, null, null)
+            compoundDrawablePadding = dp(12)
             visibility = View.GONE
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -192,57 +264,82 @@ class MainActivity : Activity() {
         }
 
         // One tap to the places people actually go.
-        val places = LinearLayout(this)
-        places.addView(button("Storage") { go(root) })
-        for ((label, path) in listOf("Downloads" to "Download", "Camera" to "DCIM", "Pictures" to "Pictures",
-            "Documents" to "Documents", "Music" to "Music", "Movies" to "Movies")) {
-            places.addView(button(label) { go(File(root, path)) })
+        val places = LinearLayout(this).apply { setPadding(dp(12), dp(4), dp(4), dp(8)) }
+        fun place(name: String, glyph: String, dir: File?, click: () -> Unit) {
+            val chip = pill(name, glyph, false) { click() }
+            chips.add(dir to chip)
+            places.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        }
+        place("Storage", "phone", root) { go(root) }
+        for ((name, path, glyph) in listOf(
+            Triple("Downloads", "Download", "download"), Triple("Camera", "DCIM", "camera"),
+            Triple("Pictures", "Pictures", "image"), Triple("Documents", "Documents", "file"),
+            Triple("Music", "Music", "music"), Triple("Movies", "Movies", "film"),
+        )) {
+            place(name, glyph, File(root, path)) { go(File(root, path)) }
         }
         for (dir in getExternalFilesDirs(null).drop(1).filterNotNull()) {
-            val card = File(dir.path.substringBefore("/Android/"))
-            places.addView(button("SD card") { go(card) })
+            val sd = File(dir.path.substringBefore("/Android/"))
+            place("SD card", "card", sd) { go(sd) }
         }
-        places.addView(button("Bin") { openBin() })
+        if (!picking) place("Bin", "trash", null) { openBin() }
 
         panesBox = LinearLayout(this)
         for (pane in panes) panesBox.addView(build(pane))
 
-        statusText = TextView(this).apply { setPadding(dp(16), 0, 0, 0) }
+        statusText = label("", 13f)
         statusBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+        tint(statusBar)
         status = row().apply {
+            background = rounded(palette.surface, dp(16))
+            setPadding(dp(16), dp(8), dp(8), dp(8))
             val column = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(statusText)
                 addView(statusBar, LinearLayout.LayoutParams(-1, -2))
             }
             addView(column, wide())
-            addView(button("Cancel") { job?.cancel() })
+            addView(iconButton("close", "Cancel") { job?.cancel() })
             visibility = View.GONE
         }
-        undoRow = row().apply { visibility = View.GONE }
-        actions = LinearLayout(this)
+        undoRow = row().apply {
+            background = rounded(palette.surface, dp(16))
+            setPadding(dp(16), dp(6), dp(8), dp(6))
+            visibility = View.GONE
+        }
+        actions = LinearLayout(this).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+        }
+        buildPlayer()
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.background)
             addView(top)
-            addView(HorizontalScrollView(context).apply { addView(places) })
-            addView(searchBox)
+            addView(HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(places)
+            })
+            addView(searchBox, card())
             addView(panesBox, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(status)
-            addView(undoRow)
+            addView(status, card())
+            addView(undoRow, card())
+            addView(playerBar, card(8))
             addView(actions)
         }
     }
 
     private fun build(pane: Pane): View {
-        pane.label = TextView(this).apply {
-            textSize = 13f
+        pane.label = label("", 13f, palette.text, true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
             setPadding(dp(12), dp(4), dp(12), dp(4))
             setOnClickListener { activate(pane) }
         }
         pane.list = ListView(this).apply {
+            divider = null
+            selector = pressable(null, dp(16), palette)
             adapter = Files(pane)
             setOnItemClickListener { _, _, i, _ ->
                 val r = pane.rows[i]
@@ -256,7 +353,7 @@ class MainActivity : Activity() {
                 true
             }
         }
-        pane.empty = TextView(this).apply {
+        pane.empty = label("", 15f, palette.muted).apply {
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24))
             setOnClickListener { activate(pane) }
@@ -286,7 +383,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        arrange()
+        if (Palette(this).dark != palette.dark) recreate() else arrange()
     }
 
     private fun activate(pane: Pane) {
@@ -333,6 +430,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshAll()
+        main.post(tick)
+    }
+
+    override fun onPause() {
+        main.removeCallbacks(tick)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -456,28 +559,42 @@ class MainActivity : Activity() {
 
     private fun show(from: List<Row>, pane: Pane = current) {
         val filter = if (pane === current && searchBox.visibility == View.VISIBLE) searchBox.text.toString().trim() else ""
-        pane.rows = if (filter.isEmpty()) from else from.filter { it.name.contains(filter, ignoreCase = true) }
+        val found = if (filter.isEmpty()) from else from.filter { it.name.contains(filter, ignoreCase = true) }
+        pane.rows = if (picking) found.filter { it.dir || wanted(it.name) } else found
         render(pane)
     }
 
     private fun describe(pane: Pane): String = when (val s = pane.screen) {
-        is Screen.Folder -> if (pane.folder == root) "Storage" else pane.folder.path.removePrefix(root.path + "/")
+        is Screen.Folder -> if (pane.folder == root) "Storage" else pane.folder.name
         is Screen.Bin -> "Bin"
-        is Screen.Search -> "\"${s.query}\" in ${pane.folder.name}: ${pane.rows.size} found"
-        is Screen.Space -> "Space used in ${pane.folder.name}"
-        is Screen.Archive -> s.file.name + if (s.inside.isEmpty()) "" else "/${s.inside}"
+        is Screen.Search -> "\"${s.query}\""
+        is Screen.Space -> "Space used"
+        is Screen.Archive -> if (s.inside.isEmpty()) s.file.name else s.inside.substringAfterLast('/')
+    }
+
+    /** The smaller line under the title. */
+    private fun where(pane: Pane): String = when (val s = pane.screen) {
+        is Screen.Folder -> "${pane.rows.size} items" +
+            if (pane.folder == root) "" else "  ·  " + pane.folder.path.removePrefix(root.path + "/")
+        is Screen.Bin -> "${pane.rows.size} items"
+        is Screen.Search -> "${pane.rows.size} found in ${pane.folder.name}"
+        is Screen.Space -> "in ${pane.folder.name}, largest first"
+        is Screen.Archive -> "Inside " + s.file.name
     }
 
     private fun render(pane: Pane = current) {
         (pane.list.adapter as BaseAdapter).notifyDataSetChanged()
-        val text = describe(pane)
-        pane.label.text = text
+        pane.label.text = describe(pane)
         pane.label.visibility = if (dual) View.VISIBLE else View.GONE
-        pane.label.setBackgroundColor(if (pane === current) Color.argb(60, 80, 140, 255) else Color.TRANSPARENT)
-        if (pane === current) {
-            header.text = text
-            bottomBar()
+        pane.label.background = if (pane === current) rounded(palette.soft, dp(10)) else null
+        if (pane !== current) return
+        header.text = if (picking) "Choose a file" else describe(pane)
+        subheader.text = if (picking) describe(pane) else where(pane)
+        for ((dir, chip) in chips) {
+            val here = if (dir == null) pane.screen == Screen.Bin else pane.screen == Screen.Folder && pane.folder == dir
+            chip.background = pressable(rounded(if (here) palette.soft else palette.surface, dp(22)), dp(22), palette)
         }
+        bottomBar()
     }
 
     // ------------------------------------------------------------ the list
@@ -492,7 +609,9 @@ class MainActivity : Activity() {
             val h = view.tag as Holder
             val r = pane.rows[i]
             val ticked = r.key in pane.selected
-            view.setBackgroundColor(if (ticked) Color.argb(60, 80, 140, 255) else Color.TRANSPARENT)
+            view.background = if (ticked) InsetDrawable(rounded(palette.soft, dp(16)), dp(8), dp(2), dp(8), dp(2)) else null
+            // A new background can replace the padding, so set it again.
+            view.setPadding(dp(16), dp(8), dp(16), dp(8))
             h.name.text = r.name
             val detail = mutableListOf<String>()
             if (r.size >= 0 && (!r.dir || pane.screen == Screen.Space)) detail += size(r.size)
@@ -501,22 +620,24 @@ class MainActivity : Activity() {
             if (r.note.isNotEmpty()) detail += r.note
             h.detail.text = detail.joinToString("  ·  ")
             h.detail.visibility = if (detail.isEmpty()) View.GONE else View.VISIBLE
-            h.icon.text = when {
-                ticked -> "✅"
-                r.dir -> "📁"
-                archive.matches(r.name) -> "📦"
-                image.matches(r.name) -> "🖼"
-                ShareProvider.mime(r.name).startsWith("video/") -> "🎬"
-                ShareProvider.mime(r.name).startsWith("audio/") -> "🎵"
-                r.name.endsWith(".apk", true) -> "🤖"
-                else -> "📄"
+            val (glyph, color) = when {
+                r.dir -> "folder" to palette.folder
+                archive.matches(r.name) -> "archive" to palette.archive
+                image.matches(r.name) -> "image" to palette.image
+                isVideo(r.name) -> "video" to palette.video
+                isAudio(r.name) -> "music" to palette.audio
+                r.name.endsWith(".apk", true) -> "package" to palette.app
+                else -> "file" to palette.muted
             }
+            h.icon.setImageDrawable(if (ticked) Glyph("check", palette.onAccent, dp(22)) else Glyph(glyph, color, dp(22)))
+            // The tile behind the icon is a faint wash of its colour.
+            h.icon.background = rounded(if (ticked) palette.accent else (color and 0x00FFFFFF) or 0x22000000, dp(14))
             h.icon.visibility = View.VISIBLE
             h.picture.visibility = View.GONE
             h.picture.tag = null
             h.picture.setImageDrawable(null)
             val onDisk = pane.screen !is Screen.Archive && pane.screen != Screen.Bin
-            if (!ticked && !r.dir && onDisk && image.matches(r.name)) thumbnail(r, h)
+            if (!ticked && !r.dir && onDisk && (image.matches(r.name) || isVideo(r.name))) thumbnail(r, h)
             // Tapping the icon selects without a long press.
             val select = View.OnClickListener {
                 activate(pane)
@@ -529,25 +650,29 @@ class MainActivity : Activity() {
     }
 
     private fun newRow(): View {
-        val icon = TextView(this).apply { textSize = 24f; gravity = Gravity.CENTER; isFocusable = false }
-        val picture = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; isFocusable = false }
-        val name = TextView(this).apply { textSize = 16f; maxLines = 2; ellipsize = TextUtils.TruncateAt.MIDDLE }
-        val detail = TextView(this).apply { textSize = 12f; alpha = 0.7f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val icon = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER; isFocusable = false }
+        val picture = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            isFocusable = false
+            background = rounded(palette.surface, dp(14))
+            clipToOutline = true
+        }
+        val name = label("", 15.5f).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.MIDDLE }
+        val detail = label("", 12.5f, palette.muted).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         val box = FrameLayout(this).apply {
             addView(icon, FrameLayout.LayoutParams(-1, -1))
             addView(picture, FrameLayout.LayoutParams(-1, -1))
         }
         val text = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
+            setPadding(dp(16), 0, 0, 0)
             addView(name)
             addView(detail)
         }
         return LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            minimumHeight = dp(60)
-            addView(box, LinearLayout.LayoutParams(dp(44), dp(44)))
+            minimumHeight = dp(64)
+            addView(box, LinearLayout.LayoutParams(dp(46), dp(46)))
             addView(text, wide())
             tag = Holder(icon, picture, name, detail)
         }
@@ -564,17 +689,25 @@ class MainActivity : Activity() {
         }
         pictures.get(key)?.let { return put(it) }
         loader.execute {
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(r.key, options)
-            var sample = 1
-            while (minOf(options.outWidth, options.outHeight) / (sample * 2) >= dp(44)) sample *= 2
-            options.inJustDecodeBounds = false
-            options.inSampleSize = sample
-            val bitmap = BitmapFactory.decodeFile(r.key, options) ?: return@execute
+            val bitmap = (if (isVideo(r.name)) frame(r.key) else photo(r.key)) ?: return@execute
             pictures.put(key, bitmap)
             main.post { if (h.picture.tag == key) put(bitmap) }
         }
     }
+
+    private fun photo(path: String): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, options)
+        var sample = 1
+        while (minOf(options.outWidth, options.outHeight) / (sample * 2) >= dp(46)) sample *= 2
+        options.inJustDecodeBounds = false
+        options.inSampleSize = sample
+        return BitmapFactory.decodeFile(path, options)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun frame(path: String): Bitmap? =
+        ThumbnailUtils.createVideoThumbnail(path, MediaStore.Images.Thumbnails.MICRO_KIND)
 
     private fun size(n: Long) = when {
         n >= 1L shl 30 -> "%.1f GB".format(n / (1L shl 30).toDouble())
@@ -595,6 +728,7 @@ class MainActivity : Activity() {
 
     private fun tap(r: Row) {
         if (selected.isNotEmpty()) return toggle(r)
+        if (picking && !r.dir) return choose(listOf(File(r.key)))
         when (val s = screen) {
             Screen.Bin -> toggle(r)
             is Screen.Archive ->
@@ -620,9 +754,103 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun open(f: File) = start(Intent(Intent.ACTION_VIEW)
+    private fun isAudio(name: String) = ShareProvider.mime(name).startsWith("audio/")
+
+    private fun isVideo(name: String) = ShareProvider.mime(name).startsWith("video/") ||
+        name.substringAfterLast('.').lowercase() in setOf("mp4", "mkv", "webm", "3gp", "mov", "m4v", "avi", "ts")
+
+    /** Music and video play here; everything else goes to the app Android picks. */
+    private fun open(f: File) {
+        val audio = isAudio(f.name)
+        if (!audio && !isVideo(f.name)) return openWithApp(f)
+        // The others of the same kind in this folder play afterwards.
+        val here = if (screen is Screen.Archive) emptyList()
+        else rows.filter { !it.dir && if (audio) isAudio(it.name) else isVideo(it.name) }.map { File(it.key) }
+        val list = if (f in here) here else listOf(f)
+        val at = list.indexOf(f)
+        if (audio) PlayerService.start(this, list.map { Track(Uri.fromFile(it), it.name) }, at)
+        else VideoActivity.start(this, list, at)
+    }
+
+    private fun openWithApp(f: File) = start(Intent(Intent.ACTION_VIEW)
         .setDataAndType(ShareProvider.uri(f), ShareProvider.mime(f.name))
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+
+    // ------------------------------------------------------------ choosing a file for another app
+
+    private fun wanted(name: String): Boolean {
+        val types = intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.toList() ?: listOf(intent.type ?: "*/*")
+        val mime = ShareProvider.mime(name)
+        return types.any { it == "*/*" || it == mime || (it.endsWith("/*") && mime.startsWith(it.dropLast(1))) }
+    }
+
+    private fun choose(files: List<File>) {
+        val uris = files.filter { it.isFile }.map { ShareProvider.uri(it) }
+        if (uris.isEmpty()) return toast("Choose a file rather than a folder")
+        val result = Intent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        result.data = uris[0]
+        result.clipData = ClipData.newRawUri("", uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+        setResult(RESULT_OK, result)
+        finish()
+    }
+
+    // ------------------------------------------------------------ music
+
+    private fun buildPlayer() {
+        playerName = label("", 14f, palette.text, true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        playButton = iconButton("pause", "Play or pause") {
+            PlayerService.current?.toggle()
+            showPlayer()
+        }
+        seek = SeekBar(this).apply {
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, position: Int, fromUser: Boolean) {}
+                override fun onStartTrackingTouch(bar: SeekBar) {
+                    seeking = true
+                }
+                override fun onStopTrackingTouch(bar: SeekBar) {
+                    seeking = false
+                    PlayerService.current?.seekTo(bar.progress)
+                }
+            })
+        }
+        tint(seek)
+        val controls = row()
+        controls.addView(playerName, wide())
+        controls.addView(iconButton("previous", "Previous") { PlayerService.current?.skip(-1) })
+        controls.addView(playButton)
+        controls.addView(iconButton("next", "Next") { PlayerService.current?.skip(1) })
+        controls.addView(iconButton("close", "Stop") {
+            PlayerService.current?.close()
+            showPlayer()
+        })
+        playerBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(palette.surface, dp(20))
+            setPadding(dp(16), dp(4), dp(4), dp(6))
+            addView(controls)
+            addView(seek, LinearLayout.LayoutParams(-1, -2))
+            visibility = View.GONE
+        }
+    }
+
+    private fun showPlayer() {
+        val music = PlayerService.current
+        if (music == null || music.title.isEmpty()) {
+            playerBar.visibility = View.GONE
+            return
+        }
+        playerBar.visibility = View.VISIBLE
+        playerName.text = music.title
+        playButton.setImageDrawable(Glyph(if (music.playing) "pause" else "play", palette.text, dp(24)))
+        if (!seeking) {
+            seek.max = music.duration
+            seek.progress = music.position
+        }
+    }
 
     private fun share(files: List<File>) {
         if (files.any { it.isDirectory }) return toast("Compress a folder first, then share the archive")
@@ -641,48 +869,65 @@ class MainActivity : Activity() {
 
     private fun bottomBar() {
         actions.removeAllViews()
-        fun add(label: String, click: (View) -> Unit) = actions.addView(button(label, click), wide())
+        /** An icon with a word under it, sharing the width with its neighbours. */
+        fun add(name: String, glyph: String, click: (View) -> Unit) {
+            val item = label(name, 11.5f, palette.text).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                maxLines = 1
+                setCompoundDrawablesWithIntrinsicBounds(null, Glyph(glyph, palette.text, dp(22)), null, null)
+                compoundDrawablePadding = dp(4)
+                setPadding(0, dp(8), 0, dp(6))
+                background = pressable(null, dp(16), palette)
+                setOnClickListener { click(it) }
+            }
+            actions.addView(item, wide())
+        }
         val s = screen
         val chosen = selected.toList()
         when {
+            picking -> if (chosen.isNotEmpty()) actions.addView(pill("Choose (${chosen.size})", "check", true) {
+                if (intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) || chosen.size == 1) choose(chosen.map(::File))
+                else toast("That app takes one file at a time")
+            })
             s == Screen.Bin -> {
-                if (chosen.isNotEmpty()) add("Restore (${chosen.size})") {
+                if (chosen.isNotEmpty()) add("Restore (${chosen.size})", "restore") {
                     clearSelection()
                     work("Restoring", listOf("restore", "--bin", bin.path, "--") + chosen)
                 }
-                if (rows.isNotEmpty()) add("Empty bin") {
+                if (rows.isNotEmpty()) add("Empty bin", "trash") {
                     confirm("Delete everything in the bin for good?", "Empty") {
                         work("Emptying the bin", listOf("bin", "--empty", "--bin", bin.path))
                     }
                 }
             }
             s is Screen.Archive -> {
-                add(if (chosen.isEmpty()) "Extract all" else "Extract (${chosen.size})") { extract(s.file, chosen, s.entries.any { it.encrypted }) }
+                add(if (chosen.isEmpty()) "Extract all" else "Extract (${chosen.size})", "extract") { extract(s.file, chosen, s.entries.any { it.encrypted }) }
                 if (chosen.isEmpty()) {
-                    add("Test") { archiveTask(s.file, "Testing", listOf("t"), s.entries.any { it.encrypted }) }
-                    add("Search inside") { searchInside(s.file, s.entries.any { it.encrypted }) }
+                    add("Test", "checked") { archiveTask(s.file, "Testing", listOf("t"), s.entries.any { it.encrypted }) }
+                    add("Search inside", "search") { searchInside(s.file, s.entries.any { it.encrypted }) }
                 }
             }
             chosen.isNotEmpty() -> {
                 val other = panes.first { it !== current }
                 if (dual && other.screen == Screen.Folder) {
-                    add("Copy across") { transfer(chosen, other.folder, false) }
-                    add("Move across") { transfer(chosen, other.folder, true) }
+                    add("Copy across", "copy") { transfer(chosen, other.folder, false) }
+                    add("Move across", "forward") { transfer(chosen, other.folder, true) }
                 } else {
-                    add("Copy") { hold(chosen, false) }
-                    add("Move") { hold(chosen, true) }
+                    add("Copy", "copy") { hold(chosen, false) }
+                    add("Move", "cut") { hold(chosen, true) }
                 }
-                add("Delete") { delete(chosen) }
-                add("Zip") { compress(chosen.map(::File)) }
-                add("More") { more(it, chosen.map(::File)) }
+                add("Delete", "trash") { delete(chosen) }
+                add("Compress", "archive") { compress(chosen.map(::File)) }
+                add("More", "more") { more(it, chosen.map(::File)) }
             }
             clip.isNotEmpty() && s == Screen.Folder -> {
-                add("${if (cutting) "Move" else "Copy"} ${clip.size} here") { paste() }
-                add("New folder") { newFolder() }
-                add("Cancel") { clip = emptyList(); render() }
+                add("${if (cutting) "Move" else "Copy"} ${clip.size} here", "paste") { paste() }
+                add("New folder", "new-folder") { newFolder() }
+                add("Cancel", "close") { clip = emptyList(); render() }
             }
-            s == Screen.Folder -> add("+ New folder") { newFolder() }
+            s == Screen.Folder -> actions.addView(pill("New folder", "new-folder", true) { newFolder() })
         }
+        actions.visibility = if (actions.childCount == 0) View.GONE else View.VISIBLE
     }
 
     private fun popup(anchor: View, items: List<Pair<String, () -> Unit>>) {
@@ -719,7 +964,7 @@ class MainActivity : Activity() {
         if (one != null) {
             if (screen == Screen.Folder) items += "Rename" to { rename(one) }
             if (!one.isDirectory) {
-                items += "Open with another app" to { open(one) }
+                items += "Open with another app" to { openWithApp(one) }
                 items += "Open as archive" to { openArchive(one) }
                 items += "Extract here" to { extract(one, emptyList(), false) }
                 items += "Add recovery record" to { work("Recovery record", listOf("protect", "--", one.path), report = true) }
@@ -733,7 +978,7 @@ class MainActivity : Activity() {
     }
 
     private fun save() {
-        getPreferences(Context.MODE_PRIVATE).edit()
+        getSharedPreferences("MainActivity", Context.MODE_PRIVATE).edit()
             .putString("sort", sort).putBoolean("descending", descending).putBoolean("hidden", hidden).putBoolean("dual", dual).apply()
     }
 
@@ -838,8 +1083,8 @@ class MainActivity : Activity() {
 
     private fun offerUndo(text: String, undo: () -> Unit) {
         undoRow.removeAllViews()
-        undoRow.addView(TextView(this).apply { this.text = text; setPadding(dp(16), 0, 0, 0) }, wide())
-        undoRow.addView(button("Undo") { undoRow.visibility = View.GONE; undo() })
+        undoRow.addView(label(text, 14f), wide())
+        undoRow.addView(pill("Undo", null, true) { undoRow.visibility = View.GONE; undo() })
         undoRow.visibility = View.VISIBLE
         main.removeCallbacks(hideUndo)
         main.postDelayed(hideUndo, 8_000)
@@ -1055,20 +1300,25 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Open an archive from another app in place, or copy it if its location is hidden. */
+    /** A file opened from another app: play music, or open an archive where it lives. */
     private fun openShared(intent: Intent?) {
         val uri = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        val type = intent.type ?: contentResolver.getType(uri) ?: ""
         thread {
             try {
+                var name = "shared"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) name = it.getString(0) ?: name
+                }
+                name = File(name).name
+                if (type.startsWith("audio/") || type == "application/ogg") {
+                    main.post { PlayerService.start(this, listOf(Track(uri, name)), 0) }
+                    return@thread
+                }
                 var target = originalFile(uri)
                 var copied = false
                 if (target == null) {
-                    var name = "shared.zip"
-                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.moveToFirst()) name = it.getString(0) ?: name
-                    }
                     val downloads = File(root, "Download/FerroFiles").apply { mkdirs() }
-                    name = File(name).name
                     var file = File(downloads, name)
                     var n = 1
                     while (file.exists()) file = File(downloads, "${n++}-$name")
@@ -1102,8 +1352,8 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null).show()
     }
 
-    private fun field(hint: String, value: String = "", secret: Boolean = false) = EditText(this).apply {
-        this.hint = hint
+    private fun field(caption: String, value: String = "", secret: Boolean = false) = EditText(this).apply {
+        hint = caption
         setText(value)
         inputType = InputType.TYPE_CLASS_TEXT or
             if (secret) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -1120,3 +1370,9 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null).show()
     }
 }
+
+/**
+ * The same screen, opened by another app that wants a file. It is a separate activity
+ * so that the answer goes back to whoever asked.
+ */
+class PickerActivity : MainActivity()
