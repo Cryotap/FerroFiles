@@ -8,6 +8,7 @@ pub mod fzx;
 pub mod inflate;
 pub mod lzma;
 pub mod progress;
+pub mod recyclebin;
 pub mod recovery;
 pub mod sevenz;
 pub mod split;

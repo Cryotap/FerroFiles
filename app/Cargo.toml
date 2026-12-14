@@ -10,6 +10,8 @@ edition = "2021"
 ferrozip = { path = ".." }
 eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 rfd = "0.18"
+# Decodes pictures for the preview pane.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 
 [profile.release]
 lto = true

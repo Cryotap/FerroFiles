@@ -184,9 +184,6 @@ fn run(args: Vec<String>) -> util::Result<bool> {
         }
         "trash" => {
             need(1)?;
-            #[cfg(windows)]
-            files::recycle(&paths())?;
-            #[cfg(not(windows))]
             for n in files::trash(&paths(), &the_bin())? {
                 print!("{n}\0");
             }

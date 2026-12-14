@@ -325,73 +325,199 @@ fn decode_path(s: &str) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Move items to the bin. Returns their names inside the bin, for undo.
-pub fn trash(paths: &[PathBuf], bin: &Path) -> Result<Vec<String>> {
+/// Where `p` is, with the folder part resolved but a final link left alone.
+fn located(p: &Path) -> Result<PathBuf> {
+    Ok(fs::canonicalize(p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.join(name_of(p)?))
+}
+
+/// Undo a move: put `from` back at exactly `to`, without replacing anything.
+pub fn move_back(from: &Path, to: &Path) -> Result<()> {
+    // A change of letter case only is the same file on case-insensitive drives.
+    let case_only = from.parent() == to.parent() && name_of(from)?.to_lowercase() == name_of(to)?.to_lowercase();
+    if exists(to) && !case_only {
+        return bad(format!("{} exists again, so it was not replaced", to.display()));
+    }
+    move_one(from, to, &progress::current())
+}
+
+/// The top folder of the drive that holds `p`.
+#[cfg(unix)]
+fn volume_top(p: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = fs::symlink_metadata(p)?.dev();
+    let mut top = p;
+    while let Some(up) = top.parent() {
+        if fs::symlink_metadata(up)?.dev() != device {
+            break;
+        }
+        top = up;
+    }
+    Ok(top.to_path_buf())
+}
+
+/// What the bin is called on drives other than the one holding the main bin.
+#[cfg(unix)]
+fn volume_bin_name(bin: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    match bin.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        // A hidden bin such as ".FerroBin" keeps its name everywhere.
+        Some(n) if n.starts_with('.') => n,
+        _ => format!(".Trash-{}", fs::metadata("/proc/self").map_or(0, |m| m.uid())),
+    }
+}
+
+/// Bins on other drives, found from the list of mounted file systems.
+#[cfg(unix)]
+fn volume_bins(bin: &Path) -> Vec<PathBuf> {
+    let name = volume_bin_name(bin);
+    let mut tops: Vec<PathBuf> = fs::read_to_string("/proc/self/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !matches!(l.split(' ').nth(2), Some("proc" | "sysfs" | "cgroup" | "cgroup2" | "devpts" | "autofs")))
+        .filter_map(|l| l.split(' ').nth(1))
+        .map(|m| PathBuf::from(m.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")))
+        .collect();
+    // Android memory cards.
+    tops.extend(fs::read_dir("/storage").into_iter().flatten().flatten().map(|e| e.path()));
+    let main = fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let mut out: Vec<PathBuf> = tops.iter().map(|t| t.join(&name)).filter(|b| *b != main && fs::symlink_metadata(b).is_ok_and(|m| m.is_dir()) && b.join("info").is_dir()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Put one item into one bin. `top` is set for a bin on another drive.
+#[cfg(not(windows))]
+fn trash_into(full: &Path, bin: &Path, top: Option<&Path>) -> Result<String> {
     let (files, info) = (bin.join("files"), bin.join("info"));
+    // A bin that is a link could send files anywhere.
+    if fs::symlink_metadata(bin).is_ok_and(|m| m.file_type().is_symlink()) {
+        return bad(format!("{} is a link, so it is not used as a bin", bin.display()));
+    }
     fs::create_dir_all(&files)?;
     fs::create_dir_all(&info)?;
     let bin_full = fs::canonicalize(bin)?;
+    if bin_full.starts_with(full) || full.starts_with(&bin_full) {
+        return bad("that is the bin itself; use permanent delete");
+    }
+    let base = name_of(full)?;
+    let mut name = base.clone();
+    let mut n = 1;
+    while exists(&files.join(&name)) || info.join(format!("{name}.trashinfo")).exists() {
+        name = format!("{n} {base}");
+        n += 1;
+    }
+    let (y, mo, d, h, mi, s) = civil(seconds(Ok(SystemTime::now())));
+    let note = info.join(format!("{name}.trashinfo"));
+    // Other drives may be mounted elsewhere next time, so their paths are relative.
+    let recorded = top.and_then(|t| full.strip_prefix(t).ok()).unwrap_or(full);
+    fs::write(&note, format!("[Trash Info]\nPath={}\nDeletionDate={y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}\n", encode_path(recorded)))?;
+    let moved = match top {
+        // Last resort: the main bin on another drive, which means copying.
+        None => move_one(full, &files.join(&name), &progress::current()),
+        Some(_) => fs::rename(full, files.join(&name)),
+    };
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&note);
+        return Err(e);
+    }
+    Ok(if top.is_some() { note.to_string_lossy().into_owned() } else { name })
+}
+
+/// Move items to the bin. Returns an id for each, for `restore` and undo.
+/// Items on another drive go to a bin on that drive.
+#[cfg(not(windows))]
+pub fn trash(paths: &[PathBuf], bin: &Path) -> Result<Vec<String>> {
     let p = progress::current();
-    let mut names = Vec::new();
+    let mut ids = Vec::new();
     for path in paths {
         p.check()?;
         protect(path)?;
-        let full = fs::canonicalize(path.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.join(name_of(path)?);
-        if bin_full.starts_with(&full) || full.starts_with(&bin_full) {
-            return bad("that is the bin itself; use permanent delete");
+        let full = located(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            fs::create_dir_all(bin)?;
+            if fs::symlink_metadata(&full)?.dev() != fs::metadata(bin)?.dev() {
+                let top = volume_top(&full)?;
+                let other = top.join(volume_bin_name(bin));
+                if let Ok(id) = trash_into(&full, &other, Some(&top)) {
+                    ids.push(id);
+                    continue;
+                }
+            }
         }
-        let base = name_of(path)?;
-        let mut name = base.clone();
-        let mut n = 1;
-        while exists(&files.join(&name)) || info.join(format!("{name}.trashinfo")).exists() {
-            name = format!("{n} {base}");
-            n += 1;
-        }
-        let (y, mo, d, h, mi, s) = civil(seconds(Ok(SystemTime::now())));
-        let note = info.join(format!("{name}.trashinfo"));
-        fs::write(&note, format!("[Trash Info]\nPath={}\nDeletionDate={y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}\n", encode_path(&full)))?;
-        if let Err(e) = fs::rename(path, files.join(&name)) {
-            let _ = fs::remove_file(note);
-            return if e.kind() == io::ErrorKind::CrossesDevices { bad("this drive has no bin; use permanent delete") } else { Err(e) };
-        }
-        names.push(name);
+        ids.push(trash_into(&full, bin, None)?);
     }
-    Ok(names)
+    Ok(ids)
 }
 
-/// (name in bin, original location)
-pub fn bin_list(bin: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// (id, original location, where the data is now, the note about it)
+#[cfg(not(windows))]
+fn bin_entries(bin: &Path) -> Vec<(String, PathBuf, PathBuf, PathBuf)> {
+    #[allow(unused_mut)]
+    let mut bins = vec![(bin.to_path_buf(), false)];
+    #[cfg(unix)]
+    bins.extend(volume_bins(bin).into_iter().map(|b| (b, true)));
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(bin.join("info")) else { return Ok(out) };
-    for e in entries.filter_map(|e| e.ok()) {
-        let file = e.file_name().to_string_lossy().into_owned();
-        let Some(name) = file.strip_suffix(".trashinfo") else { continue };
-        let text = fs::read_to_string(e.path()).unwrap_or_default();
-        if let Some(path) = text.lines().find_map(|l| l.strip_prefix("Path=")) {
-            out.push((name.to_string(), decode_path(path)));
+    for (folder, other) in bins {
+        for e in fs::read_dir(folder.join("info")).into_iter().flatten().flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let Some(name) = file.strip_suffix(".trashinfo") else { continue };
+            let text = fs::read_to_string(e.path()).unwrap_or_default();
+            let Some(recorded) = text.lines().find_map(|l| l.strip_prefix("Path=")) else { continue };
+            let mut original = decode_path(recorded);
+            if other && original.is_relative() {
+                // Never let a bin on a removable drive point outside that drive.
+                if original.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                    continue;
+                }
+                original = folder.parent().unwrap_or(Path::new("/")).join(original);
+            }
+            let id = if other { e.path().to_string_lossy().into_owned() } else { name.to_string() };
+            out.push((id, original, folder.join("files").join(name), e.path()));
         }
     }
-    out.sort_by(|a, b| natural(&a.0, &b.0));
-    Ok(out)
+    out.sort_by(|a, b| natural(&name_of(&a.1).unwrap_or_default(), &name_of(&b.1).unwrap_or_default()));
+    out
+}
+
+/// (id, original location)
+#[cfg(not(windows))]
+pub fn bin_list(bin: &Path) -> Result<Vec<(String, PathBuf)>> {
+    Ok(bin_entries(bin).into_iter().map(|e| (e.0, e.1)).collect())
 }
 
 /// Put items back where they came from (renamed if that spot is now taken).
-pub fn restore(bin: &Path, names: &[String]) -> Result<Vec<PathBuf>> {
-    let all = bin_list(bin)?;
+#[cfg(not(windows))]
+pub fn restore(bin: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
+    let all = bin_entries(bin);
     let mut back = Vec::new();
-    for n in names {
-        let (_, original) = all.iter().find(|x| &x.0 == n).ok_or_else(|| err(format!("{n} is not in the bin")))?;
-        let parent = original.parent().filter(|p| p.is_absolute()).ok_or_else(|| err("the original location is unknown"))?;
-        fs::create_dir_all(parent)?;
-        let target = unique(parent, &name_of(original)?);
-        move_one(&bin.join("files").join(n), &target, &progress::current())?;
-        fs::remove_file(bin.join("info").join(format!("{n}.trashinfo")))?;
-        back.push(target);
+    for id in ids {
+        let (_, original, data, note) = all.iter().find(|x| &x.0 == id).ok_or_else(|| err(format!("{id} is not in the bin")))?;
+        back.push(put_back(data, original)?);
+        fs::remove_file(note)?;
     }
     Ok(back)
 }
 
+fn put_back(data: &Path, original: &Path) -> Result<PathBuf> {
+    let parent = original.parent().filter(|p| p.is_absolute()).ok_or_else(|| err("the original location is unknown"))?;
+    fs::create_dir_all(parent)?;
+    let target = unique(parent, &name_of(original)?);
+    move_one(data, &target, &progress::current())?;
+    Ok(target)
+}
+
+#[cfg(not(windows))]
 pub fn empty_bin(bin: &Path) -> Result<()> {
+    for (_, _, data, note) in bin_entries(bin) {
+        if exists(&data) {
+            remove_one(&data)?;
+        }
+        fs::remove_file(note)?;
+    }
+    // Anything left in the main bin without a note.
     for sub in ["files", "info"] {
         if let Ok(entries) = fs::read_dir(bin.join(sub)) {
             for e in entries {
@@ -402,9 +528,59 @@ pub fn empty_bin(bin: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn recycle_folders() -> Vec<PathBuf> {
+    ('A'..='Z')
+        .flat_map(|d| fs::read_dir(format!("{d}:\\$Recycle.Bin")).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .collect()
+}
+
+/// (id, original location). The `bin` folder is not used on Windows.
+#[cfg(windows)]
+pub fn bin_list(_bin: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = crate::recyclebin::list(&recycle_folders());
+    out.sort_by(|a, b| natural(&name_of(&a.1).unwrap_or_default(), &name_of(&b.1).unwrap_or_default()));
+    Ok(out)
+}
+
+/// Move to the Recycle Bin and return the ids of the new entries, for undo.
+/// Drives without a Recycle Bin make Windows ask first, and give no id.
+#[cfg(windows)]
+pub fn trash(paths: &[PathBuf], bin: &Path) -> Result<Vec<String>> {
+    let before: std::collections::HashSet<String> = bin_list(bin)?.into_iter().map(|x| x.0).collect();
+    let wanted: Vec<String> = paths.iter().filter_map(|p| std::path::absolute(p).ok()).map(|p| p.to_string_lossy().to_lowercase()).collect();
+    recycle(paths)?;
+    Ok(bin_list(bin)?.into_iter().filter(|(id, from)| !before.contains(id) && wanted.contains(&from.to_string_lossy().to_lowercase())).map(|x| x.0).collect())
+}
+
+#[cfg(windows)]
+pub fn restore(bin: &Path, ids: &[String]) -> Result<Vec<PathBuf>> {
+    let all = bin_list(bin)?;
+    let mut back = Vec::new();
+    for id in ids {
+        let (_, original) = all.iter().find(|x| &x.0 == id).ok_or_else(|| err(format!("{id} is not in the bin")))?;
+        let data = crate::recyclebin::data_of(Path::new(id)).ok_or_else(|| err("not a Recycle Bin entry"))?;
+        back.push(put_back(&data, original)?);
+        fs::remove_file(id)?;
+    }
+    Ok(back)
+}
+
+#[cfg(windows)]
+pub fn empty_bin(bin: &Path) -> Result<()> {
+    for (id, _) in bin_list(bin)? {
+        if let Some(data) = crate::recyclebin::data_of(Path::new(&id)) {
+            remove_one(&data)?;
+        }
+        fs::remove_file(id)?;
+    }
+    Ok(())
+}
+
 /// Windows has its own Recycle Bin.
 #[cfg(windows)]
-pub fn recycle(paths: &[PathBuf]) -> Result<()> {
+fn recycle(paths: &[PathBuf]) -> Result<()> {
     #[repr(C)]
     struct FileOp {
         window: *mut std::ffi::c_void,

@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! FerroFiles: a file manager with archives built in, for Windows and Linux.
+mod dragout;
+mod preview;
 mod system;
 
 use eframe::egui;
@@ -11,7 +13,7 @@ use ferrozip::{crypto, recovery};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct Row {
@@ -102,6 +104,8 @@ struct Job {
     label: String,
     progress: Arc<Progress>,
     result: mpsc::Receiver<Result<Outcome>>,
+    /// The pane that asked.
+    side: usize,
 }
 
 #[derive(Clone)]
@@ -146,6 +150,12 @@ enum Action {
     Integrate(bool),
     FocusFilter,
     FocusLocation,
+    ToggleDual,
+    TogglePreview,
+    SwitchPane,
+    CopyAcross,
+    MoveAcross,
+    DragStart(usize),
 }
 
 struct App {
@@ -167,6 +177,18 @@ struct App {
     scroll_to: Option<usize>,
     focus_filter: bool,
     focus_location: bool,
+    /// The right-hand pane, shown when `dual` is on. `side` is the pane in use.
+    second: Tab,
+    dual: bool,
+    side: usize,
+    pane_rects: [Option<egui::Rect>; 2],
+    preview_on: bool,
+    previewer: Option<preview::Previewer>,
+    /// Rows being dragged, while the pointer is still inside the window.
+    drag: Option<(usize, Vec<PathBuf>)>,
+    /// A drag into another program that has not finished.
+    outgoing: Option<mpsc::Receiver<std::io::Result<()>>>,
+    ignore_drops_until: Option<Instant>,
 }
 
 impl Drop for App {
@@ -311,8 +333,8 @@ impl Tab {
             View::Space(items) => items.iter().filter(|i| matches(&i.name)).map(|i| row(i, false)).collect(),
             View::Bin(items) => items
                 .iter()
-                .filter(|(name, _)| matches(name))
-                .map(|(name, from)| Row { name: format!("{name}   (from {})", from.display()), key: name.clone(), dir: false, size: 0, mtime: 0 })
+                .filter(|(_, from)| matches(&file_name(from)))
+                .map(|(id, from)| Row { name: format!("{}   (from {})", file_name(from), from.parent().unwrap_or(from).display()), key: id.clone(), dir: false, size: 0, mtime: 0 })
                 .collect(),
             View::Archive { path, entries, inside } => {
                 self.location = format!("{}  >  /{inside}", path.display());
@@ -352,6 +374,15 @@ impl Tab {
 impl App {
     fn new(start: PathBuf) -> App {
         let mut app = App {
+            second: Tab::new(start.clone()),
+            dual: false,
+            side: 0,
+            pane_rects: [None; 2],
+            preview_on: false,
+            previewer: None,
+            drag: None,
+            outgoing: None,
+            ignore_drops_until: None,
             tabs: vec![Tab::new(start)],
             current: 0,
             clip: None,
@@ -374,11 +405,15 @@ impl App {
         for line in std::fs::read_to_string(settings_file()).unwrap_or_default().lines() {
             if line == "hidden" {
                 app.hidden = true;
+            } else if line == "dual" {
+                app.dual = true;
+            } else if line == "preview" {
+                app.preview_on = true;
             } else if let Some(p) = line.strip_prefix("bookmark ") {
                 app.bookmarks.push(p.into());
             }
         }
-        app.refresh();
+        app.reload();
         app
     }
 
@@ -386,6 +421,12 @@ impl App {
         let mut text = String::new();
         if self.hidden {
             text.push_str("hidden\n");
+        }
+        if self.dual {
+            text.push_str("dual\n");
+        }
+        if self.preview_on {
+            text.push_str("preview\n");
         }
         for b in &self.bookmarks {
             text.push_str(&format!("bookmark {}\n", b.display()));
@@ -397,11 +438,15 @@ impl App {
         }
     }
 
+    /// Pane 0 shows the current tab; pane 1 is the second half of the dual view.
+    fn pane(&self, side: usize) -> &Tab {
+        if side == 1 { &self.second } else { &self.tabs[self.current] }
+    }
     fn tab(&self) -> &Tab {
-        &self.tabs[self.current]
+        self.pane(self.side)
     }
     fn tab_mut(&mut self) -> &mut Tab {
-        &mut self.tabs[self.current]
+        if self.side == 1 { &mut self.second } else { &mut self.tabs[self.current] }
     }
     fn refresh(&mut self) {
         let (hidden, sort, descending) = (self.hidden, self.sort, self.descending);
@@ -469,7 +514,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(progress::with(p, work));
         });
-        self.job = Some(Job { label: label.to_string(), progress, result: rx });
+        self.job = Some(Job { label: label.to_string(), progress, result: rx, side: self.side });
     }
 
     fn open_archive(&mut self, path: PathBuf) {
@@ -487,9 +532,13 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => bad("the task stopped unexpectedly"),
         };
         let label = job.label.clone();
+        let asked = if self.dual { job.side } else { 0 };
         self.job = None;
         match result {
-            Ok(Outcome::Listed(path, entries)) => self.show(View::Archive { path, entries: Arc::new(entries), inside: String::new() }),
+            Ok(Outcome::Listed(path, entries)) => {
+                self.side = asked;
+                self.show(View::Archive { path, entries: Arc::new(entries), inside: String::new() });
+            }
             Ok(Outcome::Message(title, text)) => {
                 self.message = Some((title, text));
                 self.reload();
@@ -501,7 +550,8 @@ impl App {
             }
             // Ignore results for a folder the user has since left.
             Ok(Outcome::Show(folder, view)) => {
-                if self.tab().folder == folder {
+                if self.pane(asked).folder == folder {
+                    self.side = asked;
                     self.show(view);
                 }
             }
@@ -514,22 +564,18 @@ impl App {
 
     fn reload(&mut self) {
         let (hidden, sort, descending) = (self.hidden, self.sort, self.descending);
-        for t in &mut self.tabs {
-            if matches!(t.view, View::Folder) {
+        for t in self.tabs.iter_mut().chain([&mut self.second]) {
+            if matches!(t.view, View::Bin(_)) {
+                t.view = View::Bin(files::bin_list(&files::default_bin()).unwrap_or_default());
+            }
+            if matches!(t.view, View::Folder | View::Bin(_)) {
                 t.refresh(hidden, sort, descending);
             }
-        }
-        if matches!(self.tab().view, View::Bin(_)) {
-            let items = files::bin_list(&files::default_bin()).unwrap_or_default();
-            self.show(View::Bin(items));
         }
     }
 
     fn paste(&mut self, clip: Clip, dest: PathBuf) {
         let label = if clip.cut { "Moving" } else { "Copying" };
-        if clip.cut && self.job.is_none() {
-            self.clip = None;
-        }
         self.start(label, 0, move || {
             if clip.cut {
                 let done = files::move_to(&clip.paths, &dest)?;
@@ -544,17 +590,12 @@ impl App {
 
     fn delete(&mut self, paths: Vec<PathBuf>) {
         self.start("Moving to bin", 0, move || {
-            let n = paths.len();
-            #[cfg(windows)]
-            {
-                files::recycle(&paths)?;
-                Ok(Outcome::Done(format!("{n} item(s) moved to the Recycle Bin."), None))
-            }
-            #[cfg(not(windows))]
-            {
-                let names = files::trash(&paths, &files::default_bin())?;
-                Ok(Outcome::Done(format!("{n} item(s) moved to the bin. Ctrl+Z undoes."), Some(Undo::Trashed(names))))
-            }
+            let ids = files::trash(&paths, &files::default_bin())?;
+            // Windows gives no entry for drives without a Recycle Bin, so there is nothing to undo.
+            Ok(match ids.len() {
+                0 => Outcome::Done("Deleted. That drive has no bin.".into(), None),
+                n => Outcome::Done(format!("{n} item(s) moved to the bin. Ctrl+Z undoes."), Some(Undo::Trashed(ids))),
+            })
         });
     }
 
@@ -570,25 +611,72 @@ impl App {
             match u {
                 Undo::Moved(pairs) => {
                     for (from, to) in pairs.iter().rev() {
-                        if from.exists() {
-                            return bad(format!("{} exists again, so it was not replaced", from.display()));
-                        }
-                        std::fs::rename(to, from)?;
+                        files::move_back(to, from)?;
                     }
                 }
-                Undo::Trashed(names) => {
-                    files::restore(&files::default_bin(), &names)?;
+                Undo::Trashed(ids) => {
+                    files::restore(&files::default_bin(), &ids)?;
                 }
                 // Copies and new folders go to the bin, never straight to deletion.
                 Undo::Created(paths) => {
-                    #[cfg(windows)]
-                    files::recycle(&paths)?;
-                    #[cfg(not(windows))]
                     files::trash(&paths, &files::default_bin())?;
                 }
             }
             Ok(Outcome::Done("Undone.".into(), None))
         });
+    }
+
+    /// The other pane's folder, when it can receive files.
+    fn across(&self, from: usize) -> Option<PathBuf> {
+        let other = self.pane(1 - from);
+        (self.dual && matches!(other.view, View::Folder)).then(|| other.folder.clone())
+    }
+
+    /// The single selected file or folder, for the preview pane.
+    fn previewed(&self) -> Option<preview::Key> {
+        match self.selection().as_slice() {
+            [row] if matches!(self.tab().view, View::Folder | View::Search { .. } | View::Space(_)) => Some((PathBuf::from(&row.key), row.mtime, row.size)),
+            _ => None,
+        }
+    }
+
+    /// Follow a drag: drop on the other pane, or hand over to the system once outside.
+    fn drag_step(&mut self, ctx: &egui::Context) {
+        if let Some(done) = &self.outgoing {
+            match done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                result => {
+                    if let Ok(Err(e)) = result {
+                        self.status = format!("could not drag out: {e}");
+                    }
+                    self.outgoing = None;
+                    self.ignore_drops_until = Some(Instant::now() + Duration::from_millis(1500));
+                    self.reload();
+                }
+            }
+        }
+        let Some((from, paths)) = self.drag.clone() else { return };
+        let (position, released, copy) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released(), i.modifiers.command));
+        let outside = position.is_none_or(|p| !ctx.content_rect().contains(p));
+        if released {
+            self.drag = None;
+            let over_other = position.zip(self.pane_rects[1 - from]).is_some_and(|(p, r)| r.contains(p));
+            if let (true, Some(dest)) = (over_other, self.across(from)) {
+                self.paste(Clip { paths, cut: !copy }, dest);
+            }
+        } else if outside {
+            self.drag = None;
+            let (tx, rx) = mpsc::channel();
+            self.outgoing = Some(rx);
+            // Windows needs the drag on the window's own thread; X11 must not block it.
+            #[cfg(windows)]
+            let _ = tx.send(dragout::drag(&paths));
+            #[cfg(not(windows))]
+            std::thread::spawn(move || tx.send(dragout::drag(&paths)));
+            ctx.request_repaint();
+        } else {
+            self.status = format!("Dragging {} item(s). Drop outside the window, or on the other pane (Ctrl copies).", paths.len());
+        }
     }
 
     fn dialog(&mut self, ask: Ask) {
@@ -978,21 +1066,24 @@ impl App {
             Action::Sort(s) => {
                 self.descending = self.sort == s && !self.descending;
                 self.sort = s;
-                self.refresh();
+                self.reload();
             }
             Action::NewTab => {
+                self.side = 0;
                 let folder = self.tab().folder.clone();
                 self.tabs.push(Tab::new(folder));
                 self.current = self.tabs.len() - 1;
                 self.refresh();
             }
             Action::CloseTab(i) => {
+                self.side = 0;
                 if self.tabs.len() > 1 && i < self.tabs.len() {
                     self.tabs.remove(i);
                     self.current = self.current.min(self.tabs.len() - 1);
                 }
             }
             Action::SelectTab(i) => {
+                self.side = 0;
                 self.current = i;
                 if self.in_folder() {
                     self.refresh();
@@ -1018,6 +1109,9 @@ impl App {
             Action::Paste => {
                 if let (Some(clip), true) = (self.clip.clone(), self.in_folder()) {
                     let dest = self.tab().folder.clone();
+                    if clip.cut && self.job.is_none() {
+                        self.clip = None;
+                    }
                     self.paste(clip, dest);
                 }
             }
@@ -1121,14 +1215,8 @@ impl App {
                 });
             }
             Action::ShowBin => {
-                if cfg!(windows) {
-                    if let Err(e) = std::process::Command::new("explorer").arg("shell:RecycleBinFolder").spawn() {
-                        self.status = e.to_string();
-                    }
-                } else {
-                    let items = files::bin_list(&files::default_bin()).unwrap_or_default();
-                    self.show(View::Bin(items));
-                }
+                let items = files::bin_list(&files::default_bin()).unwrap_or_default();
+                self.show(View::Bin(items));
             }
             Action::Restore => {
                 let names: Vec<String> = self.selection().into_iter().map(|r| r.key).collect();
@@ -1171,6 +1259,42 @@ impl App {
             }
             Action::FocusFilter => self.focus_filter = true,
             Action::FocusLocation => self.focus_location = true,
+            Action::ToggleDual => {
+                self.dual = !self.dual;
+                self.side = 0;
+                self.pane_rects = [None; 2];
+                self.save();
+                self.reload();
+            }
+            Action::TogglePreview => {
+                self.preview_on = !self.preview_on;
+                self.save();
+            }
+            Action::SwitchPane => {
+                if self.dual {
+                    self.side = 1 - self.side;
+                }
+            }
+            Action::CopyAcross | Action::MoveAcross => {
+                let paths = self.selected_paths();
+                match self.across(self.side) {
+                    Some(dest) if !paths.is_empty() => self.paste(Clip { paths, cut: matches!(action, Action::MoveAcross) }, dest),
+                    _ => self.status = "Select items, and open a folder in the other pane.".into(),
+                }
+            }
+            Action::DragStart(i) => {
+                let t = self.tab_mut();
+                let Some(key) = t.rows.get(i).map(|r| r.key.clone()) else { return };
+                if !t.selected.contains(&key) {
+                    t.selected = HashSet::from([key]);
+                    t.cursor = i;
+                    t.anchor = i;
+                }
+                let paths = self.selected_paths();
+                if !paths.is_empty() && self.outgoing.is_none() {
+                    self.drag = Some((self.side, paths));
+                }
+            }
         }
     }
 
@@ -1197,16 +1321,16 @@ impl App {
             }
             let editable = self.in_folder();
             let width = (ui.available_width() - 340.0).max(200.0);
-            let location = egui::TextEdit::singleline(&mut self.tabs[self.current].location).desired_width(width);
+            let location = egui::TextEdit::singleline(&mut self.tab_mut().location).desired_width(width);
             let response = ui.add_enabled(editable, location);
             if self.focus_location {
                 response.request_focus();
                 self.focus_location = false;
             }
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                *action = Some(Action::Go(PathBuf::from(&self.tabs[self.current].location)));
+                *action = Some(Action::Go(PathBuf::from(&self.tab().location)));
             }
-            let filter = egui::TextEdit::singleline(&mut self.tabs[self.current].filter).hint_text("Filter or search").desired_width(180.0);
+            let filter = egui::TextEdit::singleline(&mut self.tab_mut().filter).hint_text("Filter or search").desired_width(180.0);
             let response = ui.add(filter);
             if self.focus_filter {
                 response.request_focus();
@@ -1221,6 +1345,20 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.dual, "Dual pane (F4)").clicked() {
+                *action = Some(Action::ToggleDual);
+            }
+            if ui.selectable_label(self.preview_on, "Preview (F3)").clicked() {
+                *action = Some(Action::TogglePreview);
+            }
+            if self.dual {
+                for (label, a) in [("Copy to other (F7)", Action::CopyAcross), ("Move to other (F8)", Action::MoveAcross)] {
+                    if ui.button(label).clicked() {
+                        *action = Some(a);
+                    }
+                }
+            }
+            ui.separator();
             if matches!(self.tab().view, View::Bin(_)) {
                 if ui.button("Restore").clicked() {
                     *action = Some(Action::Restore);
@@ -1296,7 +1434,15 @@ impl App {
         });
     }
 
-    fn file_list(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+    fn file_list(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>, side: usize) {
+        if self.dual {
+            let t = self.pane(side);
+            let title = match t.view {
+                View::Folder => t.folder.display().to_string(),
+                _ => t.title(),
+            };
+            let _ = ui.selectable_label(side == self.side, title);
+        }
         ui.horizontal(|ui| {
             for (label, s) in [("Name", Sort::Name), ("Size", Sort::Size), ("Modified", Sort::Date), ("Type", Sort::Type)] {
                 if ui.selectable_label(self.sort == s, label).clicked() {
@@ -1307,18 +1453,20 @@ impl App {
         ui.separator();
         let height = ui.spacing().interact_size.y;
         let step = height + ui.spacing().item_spacing.y;
-        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
-        if let Some(i) = self.scroll_to.take() {
+        let mut area = egui::ScrollArea::vertical().id_salt(side).auto_shrink(false);
+        if let Some(i) = self.scroll_to.take_if(|_| side == self.side) {
             area = area.vertical_scroll_offset(i.saturating_sub(8) as f32 * step);
         }
-        let t = &self.tabs[self.current];
+        let t = self.pane(side);
         area.show_rows(ui, height, t.rows.len(), |ui, range| {
             for i in range {
                 let row = &t.rows[i];
                 ui.horizontal(|ui| {
                     let icon = if row.dir { "📁" } else if is_archive(&row.name) { "📦" } else { "📄" };
-                    let response = ui.selectable_label(t.selected.contains(&row.key), format!("{icon} {}", row.name));
-                    if response.double_clicked() {
+                    let response = ui.selectable_label(t.selected.contains(&row.key), format!("{icon} {}", row.name)).interact(egui::Sense::click_and_drag());
+                    if response.drag_started() {
+                        *action = Some(Action::DragStart(i));
+                    } else if response.double_clicked() {
                         *action = Some(Action::Activate(i));
                     } else if response.clicked() {
                         *action = Some(Action::Click(i, ui.input(|x| x.modifiers)));
@@ -1381,7 +1529,7 @@ impl App {
                 _ if pressed(Key::ArrowUp) => Action::Move(-1, shift),
                 _ if pressed(Key::PageDown) => Action::Move(20, shift),
                 _ if pressed(Key::PageUp) => Action::Move(-20, shift),
-                _ if pressed(Key::Enter) => Action::Activate(self.tabs[self.current].cursor),
+                _ if pressed(Key::Enter) => Action::Activate(self.tab().cursor),
                 _ if pressed(Key::Backspace) => Action::Up,
                 _ if pressed(Key::Delete) && shift => Action::DeleteForever,
                 _ if pressed(Key::Delete) => Action::Delete,
@@ -1395,6 +1543,11 @@ impl App {
                 _ if ctrl && pressed(Key::F) => Action::FocusFilter,
                 _ if ctrl && pressed(Key::L) => Action::FocusLocation,
                 _ if ctrl && pressed(Key::H) => Action::ToggleHidden,
+                _ if pressed(Key::F3) => Action::TogglePreview,
+                _ if pressed(Key::F4) => Action::ToggleDual,
+                _ if pressed(Key::F6) => Action::SwitchPane,
+                _ if pressed(Key::F7) => Action::CopyAcross,
+                _ if pressed(Key::F8) => Action::MoveAcross,
                 _ => return None,
             })
         });
@@ -1471,7 +1624,9 @@ impl App {
 
     fn dropped(&mut self, ui: &egui::Ui) {
         let paths: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !paths.is_empty() && self.in_folder() {
+        // Files dragged out of this window and back onto it are not new files.
+        let own = self.outgoing.is_some() || self.ignore_drops_until.is_some_and(|t| Instant::now() < t);
+        if !paths.is_empty() && !own && self.in_folder() {
             let dest = self.tab().folder.clone();
             self.paste(Clip { paths, cut: false }, dest);
         }
@@ -1522,9 +1677,34 @@ impl eframe::App for App {
         egui::Panel::left("places").default_size(160.0).show(ui, |ui| {
             ui.add_enabled_ui(idle, |ui| self.sidebar(ui, &mut action));
         });
+        if self.preview_on {
+            egui::Panel::right("preview").default_size(320.0).show(ui, |ui| {
+                let wanted = self.previewed();
+                self.previewer.get_or_insert_with(|| preview::Previewer::new(&ctx)).show(ui, wanted);
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_enabled_ui(idle, |ui| self.file_list(ui, &mut action));
+            ui.add_enabled_ui(idle, |ui| {
+                if !self.dual {
+                    self.file_list(ui, &mut action, 0);
+                    return;
+                }
+                ui.columns(2, |columns| {
+                    for (side, column) in columns.iter_mut().enumerate() {
+                        let rect = column.max_rect();
+                        self.pane_rects[side] = Some(rect);
+                        // Pressing anywhere in a pane makes it the one in use.
+                        if column.input(|i| i.pointer.any_pressed()) && column.rect_contains_pointer(rect) {
+                            self.side = side;
+                        }
+                        self.file_list(column, &mut action, side);
+                    }
+                });
+            });
         });
+        if idle {
+            self.drag_step(&ctx);
+        }
 
         if idle && action.is_none() && ctx.memory(|m| m.focused().is_none()) {
             self.shortcuts(ui, &mut action);
@@ -1595,11 +1775,29 @@ fn main() -> eframe::Result {
         }
     }
 
+    // Dragging files in and out works through X11, which Wayland desktops also provide.
+    // Set FERROFILES_WAYLAND=1 to use Wayland directly instead.
+    let mut wayland = None;
+    if cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("DISPLAY").is_some() && std::env::var_os("FERROFILES_WAYLAND").is_none() {
+        wayland = std::env::var_os("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_DISPLAY");
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([640.0, 420.0]).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("FerroFiles", options, Box::new(move |_| Ok(Box::new(app))))
+    eframe::run_native(
+        "FerroFiles",
+        options,
+        Box::new(move |_| {
+            // Programs opened from here should still see Wayland.
+            if let Some(w) = wayland {
+                std::env::set_var("WAYLAND_DISPLAY", w);
+            }
+            Ok(Box::new(app))
+        }),
+    )
 }
 
 /// Windows canonical paths start with `\\?\`, which other programs dislike.

@@ -19,10 +19,13 @@ On Linux run `chmod +x ferrofiles` after downloading.
 
 ## Desktop
 
+- Optional dual pane (F4) and preview pane (F3) for text, pictures, folders and archives.
+- Drag files out into other programs, or between the two panes (moves; hold Ctrl to copy).
 - Tabs, sidebar with places, drives, bin and your bookmarks, editable path bar.
 - Type to filter; **Search all** looks through every subfolder.
 - Copy and move with progress and Cancel while you keep browsing. Nothing is silently replaced.
-- Bin with restore, and undo for moves, deletes and newly made items.
+- Bin with restore, and undo for moves, deletes and newly made items. On Windows this is the
+  Recycle Bin, listed inside the app. Other drives get their own bin.
 - Space view showing which folders use the most room.
 - Archives open like folders. Compress, extract, test, search inside, verify and convert.
 
@@ -33,6 +36,7 @@ On Linux run `chmod +x ferrofiles` after downloading.
 | Delete, Shift+Delete | Bin, delete for good |
 | F2, F5, Ctrl+Shift+N | Rename, refresh, new folder |
 | Ctrl+T / W, Ctrl+L, Ctrl+F, Ctrl+H | New / close tab, path bar, filter, hidden files |
+| F3, F4, F6, F7, F8 | Preview, dual pane, switch pane, copy across, move across |
 
 ## Android
 
@@ -41,7 +45,8 @@ Install the APK and grant "All files access".
 - One tap to Downloads, Camera, Documents and the other usual folders, and to an SD card.
 - Tap a file's icon (or long-press) to select; Copy, Move, Delete, Zip and More appear at the bottom.
 - The search button filters as you type; press the keyboard's search key to include subfolders.
-- Deleted files go to a bin (`.FerroBin` in storage) with Undo and Restore.
+- Deleted files go to a bin (`.FerroBin` in storage and on each SD card) with Undo and Restore.
+- Optional dual pane from the menu: side by side in landscape, stacked in portrait.
 - "What is using space?" lists folders by size.
 - Archives open like folders; extraction goes into the archive's own folder.
 
@@ -77,10 +82,11 @@ already compressed and barely shrink.
 
 ## Limits
 
-- No dual-pane view, bulk rename, file previews on desktop, network drives or cloud storage.
-- Android: no tabs, and tasks stop if the system closes the app. SD cards have no bin.
-- Windows: deleting uses the Recycle Bin, which this app cannot list, restore from or undo.
-- You cannot drag files out of the desktop app. Drag and drop may not work under Wayland.
+- No PDF or video previews, bulk rename, network drives or cloud storage.
+- Linux: on Wayland desktops the app runs through XWayland so that drag and drop works. Set
+  `FERROFILES_WAYLAND=1` to use Wayland directly; drag and drop then stops working.
+- Windows: from search results, a drag only carries the items in the first item's folder.
+- Android: no tabs, no drag and drop, and tasks stop if the system closes the app.
 - 7z: no encrypted archives, no BCJ2, no ARM filters. Archives cannot be edited in place.
 - ZIP encryption hides file contents, not names. The AES code is not hardened against timing attacks.
 

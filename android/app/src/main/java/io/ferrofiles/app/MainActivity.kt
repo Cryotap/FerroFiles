@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -55,21 +56,47 @@ sealed class Screen {
 
 private class Holder(val icon: TextView, val picture: ImageView, val name: TextView, val detail: TextView)
 
+/** Everything that differs between the two halves of the dual view. */
+private class Pane {
+    lateinit var folder: File
+    var screen: Screen = Screen.Folder
+    var all = listOf<Row>()
+    var rows = listOf<Row>()
+    val selected = LinkedHashSet<String>()
+    var generation = 0
+    lateinit var box: LinearLayout
+    lateinit var label: TextView
+    lateinit var list: ListView
+    lateinit var empty: TextView
+}
+
 /** The screen. All file and archive work is done by the Rust program in libfz.so. */
 class MainActivity : Activity() {
     private lateinit var root: File
-    private lateinit var folder: File
     private lateinit var engine: Engine
     private lateinit var bin: File
 
-    private var screen: Screen = Screen.Folder
-    private var all = listOf<Row>()
-    private var rows = listOf<Row>()
-    private val selected = LinkedHashSet<String>()
+    private val panes = listOf(Pane(), Pane())
+    private var current = panes[0]
+    private var dual = false
+
+    // The pane in use. Most of the code only ever deals with this one.
+    private var folder: File
+        get() = current.folder
+        set(value) { current.folder = value }
+    private var screen: Screen
+        get() = current.screen
+        set(value) { current.screen = value }
+    private var all: List<Row>
+        get() = current.all
+        set(value) { current.all = value }
+    private val rows: List<Row> get() = current.rows
+    private val selected: LinkedHashSet<String> get() = current.selected
+    private val empty: TextView get() = current.empty
+
     private var clip = listOf<String>()
     private var cutting = false
     private var job: Engine.Call? = null
-    private var generation = 0
     private var password = ""
 
     private var sort = "name"
@@ -78,8 +105,7 @@ class MainActivity : Activity() {
 
     private lateinit var header: TextView
     private lateinit var searchBox: EditText
-    private lateinit var list: ListView
-    private lateinit var empty: TextView
+    private lateinit var panesBox: LinearLayout
     private lateinit var status: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var statusBar: ProgressBar
@@ -103,14 +129,18 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         root = Environment.getExternalStorageDirectory()
-        folder = state?.getString("folder")?.let(::File) ?: root
+        panes[0].folder = state?.getString("folder")?.let(::File) ?: root
+        panes[1].folder = state?.getString("folder2")?.let(::File) ?: root
         engine = Engine(applicationInfo.nativeLibraryDir + "/libfz.so", root.path)
         bin = File(root, ".FerroBin")
         val prefs = getPreferences(Context.MODE_PRIVATE)
         sort = prefs.getString("sort", "name") ?: "name"
         descending = prefs.getBoolean("descending", false)
         hidden = prefs.getBoolean("hidden", false)
+        dual = prefs.getBoolean("dual", false)
         setContentView(layout())
+        arrange()
+        panes.forEach { render(it) }
         askPermission()
         if (state == null) openShared(intent)
     }
@@ -174,20 +204,8 @@ class MainActivity : Activity() {
         }
         places.addView(button("Bin") { openBin() })
 
-        list = ListView(this).apply {
-            adapter = Files()
-            setOnItemClickListener { _, _, i, _ -> tap(rows[i]) }
-            setOnItemLongClickListener { _, _, i, _ ->
-                toggle(rows[i])
-                true
-            }
-        }
-        empty = TextView(this).apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        val middle = FrameLayout(this).apply {
-            addView(list)
-            addView(empty, FrameLayout.LayoutParams(-1, -1))
-        }
-        list.emptyView = empty
+        panesBox = LinearLayout(this)
+        for (pane in panes) panesBox.addView(build(pane))
 
         statusText = TextView(this).apply { setPadding(dp(16), 0, 0, 0) }
         statusBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
@@ -209,11 +227,84 @@ class MainActivity : Activity() {
             addView(top)
             addView(HorizontalScrollView(context).apply { addView(places) })
             addView(searchBox)
-            addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(panesBox, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(status)
             addView(undoRow)
             addView(actions)
         }
+    }
+
+    private fun build(pane: Pane): View {
+        pane.label = TextView(this).apply {
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setOnClickListener { activate(pane) }
+        }
+        pane.list = ListView(this).apply {
+            adapter = Files(pane)
+            setOnItemClickListener { _, _, i, _ ->
+                val r = pane.rows[i]
+                activate(pane)
+                tap(r)
+            }
+            setOnItemLongClickListener { _, _, i, _ ->
+                val r = pane.rows[i]
+                activate(pane)
+                toggle(r)
+                true
+            }
+        }
+        pane.empty = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setOnClickListener { activate(pane) }
+        }
+        val middle = FrameLayout(this).apply {
+            addView(pane.list)
+            addView(pane.empty, FrameLayout.LayoutParams(-1, -1))
+        }
+        pane.list.emptyView = pane.empty
+        pane.box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(pane.label)
+            addView(middle, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        return pane.box
+    }
+
+    /** Panes sit side by side when the screen is wide, otherwise one above the other. */
+    private fun arrange() {
+        val wideScreen = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        panesBox.orientation = if (wideScreen) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        for (pane in panes) {
+            pane.box.layoutParams = LinearLayout.LayoutParams(if (wideScreen) 0 else -1, if (wideScreen) -1 else 0, 1f)
+        }
+        panes[1].box.visibility = if (dual) View.VISIBLE else View.GONE
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        arrange()
+    }
+
+    private fun activate(pane: Pane) {
+        if (pane === current) return
+        closeSearch()
+        val old = current
+        current = pane
+        render(old)
+        render(pane)
+    }
+
+    private fun toggleDual() {
+        if (dual) activate(panes[0])
+        dual = !dual
+        arrange()
+        save()
+        panes.forEach { render(it) }
+        refreshAll()
     }
 
     // ------------------------------------------------------------ permission and lifecycle
@@ -237,11 +328,11 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) = refresh()
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) = refreshAll()
 
     override fun onResume() {
         super.onResume()
-        refresh()
+        refreshAll()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -251,7 +342,8 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
-        out.putString("folder", folder.path)
+        out.putString("folder", panes[0].folder.path)
+        out.putString("folder2", panes[1].folder.path)
     }
 
     override fun onDestroy() {
@@ -285,6 +377,15 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    private fun openBin() {
+        screen = Screen.Bin
+        selected.clear()
+        closeSearch()
+        all = emptyList()
+        show(all)
+        refresh()
+    }
+
     private fun up() {
         when (val s = screen) {
             is Screen.Archive ->
@@ -300,34 +401,39 @@ class MainActivity : Activity() {
         form("Go to folder", "Go", listOf(path)) { go(File(path.text.toString().trim())) }
     }
 
-    /** Read the current folder or bin again. Search results and sizes stay as they are. */
-    private fun refresh() {
-        val wanted = screen
-        if (wanted != Screen.Folder && wanted != Screen.Bin) return render()
-        val mine = ++generation
+    private fun refreshAll() {
+        refresh(panes[0])
+        if (dual) refresh(panes[1])
+    }
+
+    /** Read a pane's folder or bin again. Search results and sizes stay as they are. */
+    private fun refresh(pane: Pane = current) {
+        val wanted = pane.screen
+        if (wanted != Screen.Folder && wanted != Screen.Bin) return render(pane)
+        val mine = ++pane.generation
+        val dir = pane.folder
         val args = if (wanted == Screen.Bin) listOf("bin", "--bin", bin.path)
         else buildList {
             add("ls")
             add("--sort"); add(sort)
             if (descending) add("--desc")
             if (hidden) add("--hidden")
-            add("--"); add(folder.path)
+            add("--"); add(dir.path)
         }
-        val dir = folder
         thread {
             val out = engine.run(args)
             val found = if (wanted == Screen.Bin) binRows(out.text) else fileRows(out.text, dir)
             main.post {
-                if (mine != generation || screen != wanted) return@post
-                all = found
-                selected.retainAll(found.map { it.key }.toSet())
-                show(all)
-                empty.text = when {
+                if (mine != pane.generation || pane.screen != wanted) return@post
+                pane.all = found
+                pane.selected.retainAll(found.map { it.key }.toSet())
+                pane.empty.text = when {
                     !allowed() -> "No storage access yet"
                     out.code != 0 -> out.error
                     wanted == Screen.Bin -> "The bin is empty"
                     else -> "This folder is empty"
                 }
+                show(found, pane)
             }
         }
     }
@@ -348,40 +454,48 @@ class MainActivity : Activity() {
         if (p.size < 2) null else Row(p[0], File(p[1]).name, false, note = "was in ${File(p[1]).parent}")
     }
 
-    private fun show(from: List<Row>) {
-        val filter = if (searchBox.visibility == View.VISIBLE) searchBox.text.toString().trim() else ""
-        rows = if (filter.isEmpty()) from else from.filter { it.name.contains(filter, ignoreCase = true) }
-        render()
+    private fun show(from: List<Row>, pane: Pane = current) {
+        val filter = if (pane === current && searchBox.visibility == View.VISIBLE) searchBox.text.toString().trim() else ""
+        pane.rows = if (filter.isEmpty()) from else from.filter { it.name.contains(filter, ignoreCase = true) }
+        render(pane)
     }
 
-    private fun render() {
-        (list.adapter as BaseAdapter).notifyDataSetChanged()
-        header.text = when (val s = screen) {
-            is Screen.Folder -> if (folder == root) "Storage" else folder.path.removePrefix(root.path + "/")
-            is Screen.Bin -> "Bin"
-            is Screen.Search -> "\"${s.query}\" in ${folder.name}: ${rows.size} found"
-            is Screen.Space -> "Space used in ${folder.name}"
-            is Screen.Archive -> s.file.name + if (s.inside.isEmpty()) "" else "/${s.inside}"
+    private fun describe(pane: Pane): String = when (val s = pane.screen) {
+        is Screen.Folder -> if (pane.folder == root) "Storage" else pane.folder.path.removePrefix(root.path + "/")
+        is Screen.Bin -> "Bin"
+        is Screen.Search -> "\"${s.query}\" in ${pane.folder.name}: ${pane.rows.size} found"
+        is Screen.Space -> "Space used in ${pane.folder.name}"
+        is Screen.Archive -> s.file.name + if (s.inside.isEmpty()) "" else "/${s.inside}"
+    }
+
+    private fun render(pane: Pane = current) {
+        (pane.list.adapter as BaseAdapter).notifyDataSetChanged()
+        val text = describe(pane)
+        pane.label.text = text
+        pane.label.visibility = if (dual) View.VISIBLE else View.GONE
+        pane.label.setBackgroundColor(if (pane === current) Color.argb(60, 80, 140, 255) else Color.TRANSPARENT)
+        if (pane === current) {
+            header.text = text
+            bottomBar()
         }
-        bottomBar()
     }
 
     // ------------------------------------------------------------ the list
 
-    private inner class Files : BaseAdapter() {
-        override fun getCount() = rows.size
-        override fun getItem(i: Int) = rows[i]
+    private inner class Files(private val pane: Pane) : BaseAdapter() {
+        override fun getCount() = pane.rows.size
+        override fun getItem(i: Int) = pane.rows[i]
         override fun getItemId(i: Int) = i.toLong()
 
         override fun getView(i: Int, old: View?, parent: ViewGroup): View {
             val view = old ?: newRow()
             val h = view.tag as Holder
-            val r = rows[i]
-            val ticked = r.key in selected
+            val r = pane.rows[i]
+            val ticked = r.key in pane.selected
             view.setBackgroundColor(if (ticked) Color.argb(60, 80, 140, 255) else Color.TRANSPARENT)
             h.name.text = r.name
             val detail = mutableListOf<String>()
-            if (r.size >= 0 && (!r.dir || screen == Screen.Space)) detail += size(r.size)
+            if (r.size >= 0 && (!r.dir || pane.screen == Screen.Space)) detail += size(r.size)
             if (r.time > 0) detail += DateUtils.formatDateTime(this@MainActivity, r.time * 1000,
                 DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH)
             if (r.note.isNotEmpty()) detail += r.note
@@ -401,10 +515,13 @@ class MainActivity : Activity() {
             h.picture.visibility = View.GONE
             h.picture.tag = null
             h.picture.setImageDrawable(null)
-            val onDisk = screen !is Screen.Archive && screen != Screen.Bin
+            val onDisk = pane.screen !is Screen.Archive && pane.screen != Screen.Bin
             if (!ticked && !r.dir && onDisk && image.matches(r.name)) thumbnail(r, h)
             // Tapping the icon selects without a long press.
-            val select = View.OnClickListener { toggle(r) }
+            val select = View.OnClickListener {
+                activate(pane)
+                toggle(r)
+            }
             h.icon.setOnClickListener(select)
             h.picture.setOnClickListener(select)
             return view
@@ -547,8 +664,14 @@ class MainActivity : Activity() {
                 }
             }
             chosen.isNotEmpty() -> {
-                add("Copy") { hold(chosen, false) }
-                add("Move") { hold(chosen, true) }
+                val other = panes.first { it !== current }
+                if (dual && other.screen == Screen.Folder) {
+                    add("Copy across") { transfer(chosen, other.folder, false) }
+                    add("Move across") { transfer(chosen, other.folder, true) }
+                } else {
+                    add("Copy") { hold(chosen, false) }
+                    add("Move") { hold(chosen, true) }
+                }
                 add("Delete") { delete(chosen) }
                 add("Zip") { compress(chosen.map(::File)) }
                 add("More") { more(it, chosen.map(::File)) }
@@ -579,12 +702,13 @@ class MainActivity : Activity() {
                 descending = if (sort == name) !descending else name == "size" || name == "date"
                 sort = name
                 save()
-                refresh()
+                refreshAll()
             }
         }
-        items += (if (hidden) "Hide hidden files" else "Show hidden files") to { hidden = !hidden; save(); refresh() }
+        items += (if (hidden) "Hide hidden files" else "Show hidden files") to { hidden = !hidden; save(); refreshAll() }
+        items += (if (dual) "Single pane" else "Dual pane") to { toggleDual() }
         items += "What is using space?" to { analyse() }
-        items += "Refresh" to { if (screen == Screen.Folder || screen == Screen.Bin) refresh() else go(folder) }
+        items += "Refresh" to { if (screen == Screen.Folder || screen == Screen.Bin) refreshAll() else go(folder) }
         popup(anchor, items)
     }
 
@@ -610,7 +734,7 @@ class MainActivity : Activity() {
 
     private fun save() {
         getPreferences(Context.MODE_PRIVATE).edit()
-            .putString("sort", sort).putBoolean("descending", descending).putBoolean("hidden", hidden).apply()
+            .putString("sort", sort).putBoolean("descending", descending).putBoolean("hidden", hidden).putBoolean("dual", dual).apply()
     }
 
     // ------------------------------------------------------------ search and space
@@ -635,20 +759,24 @@ class MainActivity : Activity() {
 
     private fun deepSearch(query: String) {
         if (query.isEmpty()) return
+        val pane = current
         val dir = folder
         val args = mutableListOf("search")
         if (hidden) args += "--hidden"
         args += listOf("--", dir.path, query)
         work("Searching", args) { out ->
             closeSearch()
+            activate(pane)
             folder = dir
             results(Screen.Search(query), fileRows(out.text, null))
         }
     }
 
     private fun analyse() {
+        val pane = current
         val dir = folder
         work("Adding up sizes", listOf("du", "--", dir.path)) { out ->
+            activate(pane)
             folder = dir
             results(Screen.Space, fileRows(out.text, dir))
         }
@@ -656,7 +784,7 @@ class MainActivity : Activity() {
 
     private fun results(to: Screen, found: List<Row>) {
         screen = to
-        generation++
+        current.generation++
         selected.clear()
         all = found
         empty.text = "Nothing found"
@@ -674,11 +802,13 @@ class MainActivity : Activity() {
     }
 
     private fun paste() {
-        val sources = clip
         val cut = cutting
-        work(if (cut) "Moving" else "Copying", listOf(if (cut) "mv" else "cp", "--") + sources + folder.path) { out ->
-            if (cut && out.code == 0) clip = emptyList()
-        }
+        transfer(clip, folder, cut) { out -> if (cut && out.code == 0) clip = emptyList() }
+    }
+
+    private fun transfer(sources: List<String>, dest: File, cut: Boolean, then: (Engine.Output) -> Unit = {}) {
+        selected.clear()
+        work(if (cut) "Moving" else "Copying", listOf(if (cut) "mv" else "cp", "--") + sources + dest.path, then = then)
     }
 
     private fun delete(paths: List<String>) {
@@ -688,8 +818,6 @@ class MainActivity : Activity() {
                 val names = records(out.text)
                 offerUndo("${names.size} moved to the bin") { work("Restoring", listOf("restore", "--bin", bin.path, "--") + names) }
                 leaveResults()
-            } else if (out.error.contains("no bin")) {
-                deleteForGood(paths)
             } else {
                 message("Could not delete", out.error)
             }
@@ -768,7 +896,7 @@ class MainActivity : Activity() {
                 status.visibility = View.GONE
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (isFinishing) return@post
-                refresh()
+                refreshAll()
                 val detail = listOf(out.text.trim(), out.error).filter { it.isNotEmpty() }.joinToString("\n").take(8_000)
                 when {
                     call.cancelled && out.code != 0 -> toast("Cancelled")
@@ -789,6 +917,7 @@ class MainActivity : Activity() {
         password = ""
         selected.clear()
         closeSearch()
+        val pane = current
         work("Opening", listOf("l", "--tsv", "--", f.path)) { out ->
             val entries = out.text.lineSequence().mapNotNull {
                 val p = it.split('\t', limit = 4)
@@ -796,6 +925,7 @@ class MainActivity : Activity() {
                 val name = p[3].replace('\\', '/').removePrefix("./").trim('/')
                 Entry(name, p[0] == "d", p[1].toLongOrNull() ?: 0, p[2] == "1")
             }.filter { it.name.isNotEmpty() }.toList()
+            activate(pane)
             f.parentFile?.let { folder = it }
             showArchive(Screen.Archive(f, "", entries))
         }
@@ -816,7 +946,7 @@ class MainActivity : Activity() {
             else found.putIfAbsent(key, Row(key, first, false, e.size, note = if (e.encrypted) "password" else ""))
         }
         screen = a
-        generation++
+        current.generation++
         selected.clear()
         all = found.values.sortedWith(compareBy({ !it.dir }, { it.name.lowercase() }))
         empty.text = "Nothing in this archive"
