@@ -1,0 +1,17 @@
+[package]
+name = "ferrofiles"
+version = "0.1.0"
+edition = "2021"
+
+# Kept separate so the engine, command line and Android builds need no libraries.
+[workspace]
+
+[dependencies]
+ferrozip = { path = ".." }
+eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+rfd = "0.18"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
