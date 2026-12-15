@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +18,7 @@ import android.text.TextUtils
 import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.*
 import java.io.File
 
@@ -174,6 +176,13 @@ class VideoActivity : Activity() {
             keepScreenOn = true
             addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             addView(controls)
+            // The picture fills the screen; the controls stay clear of the system bars.
+            if (Build.VERSION.SDK_INT >= 35) setOnApplyWindowInsetsListener { _, insets ->
+                val edge = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                controls.setPadding(edge.left, edge.top, edge.right, edge.bottom)
+                insets
+            }
             setOnClickListener { showControls(controls.visibility != View.VISIBLE) }
         }
     }

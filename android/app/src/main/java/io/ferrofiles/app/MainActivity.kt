@@ -36,6 +36,7 @@ import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -316,6 +317,13 @@ open class MainActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(palette.background)
+            // From Android 15 apps draw behind the system bars, so keep clear of them and the keyboard.
+            if (Build.VERSION.SDK_INT >= 35) setOnApplyWindowInsetsListener { view, insets ->
+                val edge = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(edge.left, edge.top, edge.right, edge.bottom)
+                insets
+            }
             addView(top)
             addView(HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false

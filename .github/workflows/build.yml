@@ -20,7 +20,7 @@ jobs:
             file: fz.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       - name: Full tests
@@ -47,7 +47,7 @@ jobs:
           & $fz restore ($line -split "`t")[0];  if ($LASTEXITCODE) { exit 1 }
           if (-not (Test-Path scratch\b.zip)) { exit 1 }
           & $fz rm scratch;                      if ($LASTEXITCODE) { exit 1 }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: target/release/${{ matrix.file }}
@@ -65,12 +65,12 @@ jobs:
             file: ferrofiles.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: System libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - run: cargo build --release --manifest-path app/Cargo.toml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: app/target/release/${{ matrix.file }}
@@ -78,7 +78,7 @@ jobs:
   seven-zip:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y p7zip-full
       - run: cargo build --release --locked
       - run: sh tests/sevenzip.sh target/release/fz
@@ -86,12 +86,12 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.11.1
       - name: Build the Rust program for Android
@@ -108,8 +108,65 @@ jobs:
           build aarch64-linux-android   aarch64-linux-android26    arm64-v8a
           build armv7-linux-androideabi armv7a-linux-androideabi26 armeabi-v7a
           build x86_64-linux-android    x86_64-linux-android26     x86_64
-      - run: gradle -p android assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+      - name: Signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -di > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No ANDROID_KEYSTORE_BASE64 secret, so the release APK will be unsigned"
+          fi
+      # apk is for installing directly, aab is what Google Play asks for.
+      - run: gradle -p android assembleDebug assembleRelease bundleRelease --no-daemon
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Check the signature
+        if: env.ANDROID_KEYSTORE_FILE != ''
+        run: |
+          tool=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$tool" verify --print-certs android/app/build/outputs/apk/release/app-release.apk
+      - uses: actions/upload-artifact@v7
         with:
           name: ferrofiles-android
           path: android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ferrofiles-android-release
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+
+  # Every download in one place, with checksums, signed if a GPG key is set up.
+  checksums:
+    needs: [desktop, app, android]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: downloads
+      - name: Checksums and signature
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          mkdir release
+          find downloads -type f ! -name 'app-debug.apk' -exec cp {} release/ \;
+          cd release
+          sha256sum * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign SHA256SUMS
+            gpg --armor --export > signing-key.asc
+            gpg --verify SHA256SUMS.asc SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ferrofiles-release-all
+          path: release/

@@ -57,8 +57,30 @@ Install the APK and grant "All files access".
   video or an archive. Apps that only use Android's built-in document picker will still show that.
 - Light and dark themes follow the phone.
 
-The APK is signed with a temporary debug key that changes between builds, so uninstall the old
-one before installing a newer one. Set up your own signing key before publishing it.
+## Signed releases
+
+`ferrofiles-android` is a debug build for testing. `ferrofiles-android-release` holds the APK for
+installing and the AAB for Google Play. They are unsigned until you add these under
+**Settings > Secrets and variables > Actions**:
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | your keystore file as base64 text |
+| `ANDROID_KEYSTORE_PASSWORD` | the keystore password |
+| `ANDROID_KEY_ALIAS` | the key's alias |
+| `ANDROID_KEY_PASSWORD` | only if it differs from the keystore password |
+
+To make a keystore (in Termux: `pkg install openjdk-17`):
+
+    keytool -genkeypair -v -keystore release.jks -alias ferrofiles -keyalg RSA -keysize 4096 -validity 10000
+    base64 -w0 release.jks > release.txt
+
+Never upload `release.jks` or `release.txt` to the repository, and keep a backup: without the
+key you cannot publish updates.
+
+`ferrofiles-release-all` holds every release file plus `SHA256SUMS`. Add `GPG_PRIVATE_KEY`
+(an armoured private key) and `GPG_PASSPHRASE` to have that list signed. This is not Windows
+code signing, so Windows SmartScreen may still warn about the `.exe` files.
 
 ## Archive formats
 

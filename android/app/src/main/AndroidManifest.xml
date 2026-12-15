@@ -14,6 +14,7 @@
         android:label="FerroFiles"
         android:icon="@drawable/icon"
         android:requestLegacyExternalStorage="true"
+        android:enableOnBackInvokedCallback="false"
         android:theme="@style/App">
         <activity
             android:name=".MainActivity"
