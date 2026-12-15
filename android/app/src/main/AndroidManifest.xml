@@ -12,7 +12,8 @@
 
     <application
         android:label="FerroFiles"
-        android:icon="@drawable/icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:requestLegacyExternalStorage="true"
         android:enableOnBackInvokedCallback="false"
         android:theme="@style/App">
