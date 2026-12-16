@@ -104,7 +104,7 @@ class PlayerService : Service() {
         })
         session.isActive = true
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel(CHANNEL, "Music", NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(NotificationChannel(CHANNEL, tr("Music"), NotificationManager.IMPORTANCE_LOW))
         registerReceiver(unplugged, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
     }
 
@@ -190,7 +190,7 @@ class PlayerService : Service() {
     }
 
     private fun cannotPlay(song: Track) {
-        Toast.makeText(this, "Cannot play ${song.name}", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, tr("Cannot play %s", song.name), Toast.LENGTH_LONG).show()
         close()
     }
 
@@ -262,7 +262,7 @@ class PlayerService : Service() {
                 .setActions(actions)
                 .setState(if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                     position.toLong(), if (playing) 1f else 0f)
-                .addCustomAction(PlaybackState.CustomAction.Builder(CLOSE, "Close", android.R.drawable.ic_menu_close_clear_cancel).build())
+                .addCustomAction(PlaybackState.CustomAction.Builder(CLOSE, tr("Close"), android.R.drawable.ic_menu_close_clear_cancel).build())
                 .build()
         )
         getSystemService(NotificationManager::class.java).notify(NOTE, notification())
@@ -270,7 +270,7 @@ class PlayerService : Service() {
 
     private fun notification(): Notification {
         fun button(icon: Int, label: String, action: String) = Notification.Action.Builder(
-            Icon.createWithResource(this, icon), label,
+            Icon.createWithResource(this, icon), tr(label),
             PendingIntent.getService(this, 0, Intent(this, PlayerService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE),
         ).build()
         val open = PendingIntent.getActivity(this, 0,

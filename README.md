@@ -56,6 +56,11 @@ Install the APK and grant "All files access".
 - FerroFiles is offered when another app asks you to choose a file, and when you open music,
   video or an archive. Apps that only use Android's built-in document picker will still show that.
 - Light and dark themes follow the phone.
+- The app is translated into Spanish, French, German, Portuguese, Italian, Russian, Turkish, Arabic,
+  Hindi, Japanese, Korean and Chinese, and picks the phone's language. Anything else stays English.
+  Messages written by the engine (for example the details of an error) are not translated yet.
+  To add a language, add a line to the table in `android/i18n.txt` and run `python3 android/gen_strings.py`. The build does this itself, so the generated
+  `strings.xml` files are not kept in the repository.
 
 ## Signed releases
 

@@ -108,6 +108,8 @@ jobs:
           build aarch64-linux-android   aarch64-linux-android26    arm64-v8a
           build armv7-linux-androideabi armv7a-linux-androideabi26 armeabi-v7a
           build x86_64-linux-android    x86_64-linux-android26     x86_64
+      - name: Build the translations
+        run: python3 android/gen_strings.py
       - name: Signing key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

@@ -145,3 +145,17 @@ class Glyph(name: String, ink: Int, private val pixels: Int) : Drawable() {
         )
     }
 }
+
+private val NOT_NAME = Regex("[^a-z0-9]+")
+
+/**
+ * The text in the phone's language. Every English string in the app is also an entry in
+ * res/values/strings.xml, named after the words, so this finds the translation by looking
+ * up that name. Text with no entry, such as a message from the engine, is shown as it is.
+ * Placeholders (%s, %d) are filled from [args].
+ */
+fun Context.tr(text: String, vararg args: Any): String {
+    val id = resources.getIdentifier("s_" + text.lowercase().replace(NOT_NAME, "_").trim('_'), "string", packageName)
+    val shown = if (id != 0) resources.getString(id) else text
+    return if (args.isEmpty()) shown else String.format(shown, *args)
+}

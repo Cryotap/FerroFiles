@@ -80,18 +80,19 @@ class VideoActivity : Activity() {
     private fun nameOf(uri: Uri): String {
         try {
             contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) return it.getString(0) ?: "Video"
+                if (it.moveToFirst()) return it.getString(0) ?: tr("Video")
             }
         } catch (e: Exception) {
             // Some sources do not say.
         }
-        return uri.lastPathSegment ?: "Video"
+        return uri.lastPathSegment ?: tr("Video")
     }
 
     private fun button(glyph: String, size: Int, label: String, click: () -> Unit) = ImageView(this).apply {
         setImageDrawable(Glyph(glyph, Color.WHITE, dp(size)))
         scaleType = ImageView.ScaleType.CENTER
-        contentDescription = label
+        contentDescription = tr(label)
+        if (glyph == "back" && resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) scaleX = -1f
         background = pressable(null, dp(32), Palette(context))
         minimumWidth = dp(64)
         minimumHeight = dp(56)
@@ -199,7 +200,7 @@ class VideoActivity : Activity() {
         }
         video.setOnCompletionListener { if (index + 1 < videos.size) skip(1) else showControls(true) }
         video.setOnErrorListener { _, _, _ ->
-            Toast.makeText(this, "This phone cannot play ${track.name}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("This phone cannot play %s", track.name), Toast.LENGTH_LONG).show()
             finish()
             true
         }

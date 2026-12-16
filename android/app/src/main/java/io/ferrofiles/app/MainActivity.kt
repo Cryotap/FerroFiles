@@ -182,7 +182,9 @@ open class MainActivity : Activity() {
     private fun iconButton(glyph: String, description: String, click: (View) -> Unit) = ImageView(this).apply {
         setImageDrawable(Glyph(glyph, palette.text, dp(24)))
         scaleType = ImageView.ScaleType.CENTER
-        contentDescription = description
+        contentDescription = tr(description)
+        // Arabic and similar languages read right to left, so the arrow turns round too.
+        if (glyph == "back" && resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) scaleX = -1f
         background = pressable(null, dp(24), palette)
         layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         setOnClickListener { click(it) }
@@ -190,7 +192,7 @@ open class MainActivity : Activity() {
 
     /** A rounded button with words on it. */
     private fun pill(value: String, glyph: String?, filled: Boolean, click: (View) -> Unit): TextView =
-        label(value, 14f, if (filled) palette.onAccent else palette.text, true).apply {
+        label(tr(value), 14f, if (filled) palette.onAccent else palette.text, true).apply {
             gravity = Gravity.CENTER
             maxLines = 1
             setPadding(dp(16), dp(10), dp(16), dp(10))
@@ -242,7 +244,7 @@ open class MainActivity : Activity() {
         top.addView(iconButton("more", "More options") { menu(it) })
 
         searchBox = EditText(this).apply {
-            hint = "Search"
+            hint = tr("Search")
             textSize = 15f
             setTextColor(palette.text)
             setHintTextColor(palette.muted)
@@ -422,11 +424,11 @@ open class MainActivity : Activity() {
         if (allowed()) return
         if (Build.VERSION.SDK_INT >= 30) {
             AlertDialog.Builder(this)
-                .setMessage("FerroFiles is a file manager, so it needs \"All files access\".")
-                .setPositiveButton("Open settings") { _, _ ->
+                .setMessage(tr("FerroFiles is a file manager, so it needs \"All files access\"."))
+                .setPositiveButton(tr("Open settings")) { _, _ ->
                     startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 }
-                .setNegativeButton("Not now", null)
+                .setNegativeButton(tr("Not now"), null)
                 .show()
         } else {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
@@ -539,10 +541,10 @@ open class MainActivity : Activity() {
                 pane.all = found
                 pane.selected.retainAll(found.map { it.key }.toSet())
                 pane.empty.text = when {
-                    !allowed() -> "No storage access yet"
+                    !allowed() -> tr("No storage access yet")
                     out.code != 0 -> out.error
-                    wanted == Screen.Bin -> "The bin is empty"
-                    else -> "This folder is empty"
+                    wanted == Screen.Bin -> tr("The bin is empty")
+                    else -> tr("This folder is empty")
                 }
                 show(found, pane)
             }
@@ -562,7 +564,7 @@ open class MainActivity : Activity() {
 
     private fun binRows(text: String) = records(text).mapNotNull {
         val p = it.split('\t', limit = 2)
-        if (p.size < 2) null else Row(p[0], File(p[1]).name, false, note = "was in ${File(p[1]).parent}")
+        if (p.size < 2) null else Row(p[0], File(p[1]).name, false, note = tr("was in %s", File(p[1]).parent.orEmpty()))
     }
 
     private fun show(from: List<Row>, pane: Pane = current) {
@@ -573,21 +575,21 @@ open class MainActivity : Activity() {
     }
 
     private fun describe(pane: Pane): String = when (val s = pane.screen) {
-        is Screen.Folder -> if (pane.folder == root) "Storage" else pane.folder.name
-        is Screen.Bin -> "Bin"
+        is Screen.Folder -> if (pane.folder == root) tr("Storage") else pane.folder.name
+        is Screen.Bin -> tr("Bin")
         is Screen.Search -> "\"${s.query}\""
-        is Screen.Space -> "Space used"
+        is Screen.Space -> tr("Space used")
         is Screen.Archive -> if (s.inside.isEmpty()) s.file.name else s.inside.substringAfterLast('/')
     }
 
     /** The smaller line under the title. */
     private fun where(pane: Pane): String = when (val s = pane.screen) {
-        is Screen.Folder -> "${pane.rows.size} items" +
+        is Screen.Folder -> tr("%d items", pane.rows.size) +
             if (pane.folder == root) "" else "  ·  " + pane.folder.path.removePrefix(root.path + "/")
-        is Screen.Bin -> "${pane.rows.size} items"
-        is Screen.Search -> "${pane.rows.size} found in ${pane.folder.name}"
-        is Screen.Space -> "in ${pane.folder.name}, largest first"
-        is Screen.Archive -> "Inside " + s.file.name
+        is Screen.Bin -> tr("%d items", pane.rows.size)
+        is Screen.Search -> tr("%d found in %s", pane.rows.size, pane.folder.name)
+        is Screen.Space -> tr("in %s, largest first", pane.folder.name)
+        is Screen.Archive -> tr("Inside %s", s.file.name)
     }
 
     private fun render(pane: Pane = current) {
@@ -596,7 +598,7 @@ open class MainActivity : Activity() {
         pane.label.visibility = if (dual) View.VISIBLE else View.GONE
         pane.label.background = if (pane === current) rounded(palette.soft, dp(10)) else null
         if (pane !== current) return
-        header.text = if (picking) "Choose a file" else describe(pane)
+        header.text = if (picking) tr("Choose a file") else describe(pane)
         subheader.text = if (picking) describe(pane) else where(pane)
         for ((dir, chip) in chips) {
             val here = if (dir == null) pane.screen == Screen.Bin else pane.screen == Screen.Folder && pane.folder == dir
@@ -870,7 +872,7 @@ open class MainActivity : Activity() {
         if (uris.size == 1) intent.putExtra(Intent.EXTRA_STREAM, uris[0])
         else intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         intent.clipData = ClipData.newRawUri("", uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
-        start(Intent.createChooser(intent, "Share"))
+        start(Intent.createChooser(intent, tr("Share")))
     }
 
     // ------------------------------------------------------------ bottom bar and menus
@@ -879,7 +881,7 @@ open class MainActivity : Activity() {
         actions.removeAllViews()
         /** An icon with a word under it, sharing the width with its neighbours. */
         fun add(name: String, glyph: String, click: (View) -> Unit) {
-            val item = label(name, 11.5f, palette.text).apply {
+            val item = label(tr(name), 11.5f, palette.text).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 maxLines = 1
                 setCompoundDrawablesWithIntrinsicBounds(null, Glyph(glyph, palette.text, dp(22)), null, null)
@@ -893,12 +895,12 @@ open class MainActivity : Activity() {
         val s = screen
         val chosen = selected.toList()
         when {
-            picking -> if (chosen.isNotEmpty()) actions.addView(pill("Choose (${chosen.size})", "check", true) {
+            picking -> if (chosen.isNotEmpty()) actions.addView(pill(tr("Choose (%d)", chosen.size), "check", true) {
                 if (intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) || chosen.size == 1) choose(chosen.map(::File))
                 else toast("That app takes one file at a time")
             })
             s == Screen.Bin -> {
-                if (chosen.isNotEmpty()) add("Restore (${chosen.size})", "restore") {
+                if (chosen.isNotEmpty()) add(tr("Restore (%d)", chosen.size), "restore") {
                     clearSelection()
                     work("Restoring", listOf("restore", "--bin", bin.path, "--") + chosen)
                 }
@@ -909,7 +911,7 @@ open class MainActivity : Activity() {
                 }
             }
             s is Screen.Archive -> {
-                add(if (chosen.isEmpty()) "Extract all" else "Extract (${chosen.size})", "extract") { extract(s.file, chosen, s.entries.any { it.encrypted }) }
+                add(if (chosen.isEmpty()) "Extract all" else tr("Extract (%d)", chosen.size), "extract") { extract(s.file, chosen, s.entries.any { it.encrypted }) }
                 if (chosen.isEmpty()) {
                     add("Test", "checked") { archiveTask(s.file, "Testing", listOf("t"), s.entries.any { it.encrypted }) }
                     add("Search inside", "search") { searchInside(s.file, s.entries.any { it.encrypted }) }
@@ -929,7 +931,7 @@ open class MainActivity : Activity() {
                 add("More", "more") { more(it, chosen.map(::File)) }
             }
             clip.isNotEmpty() && s == Screen.Folder -> {
-                add("${if (cutting) "Move" else "Copy"} ${clip.size} here", "paste") { paste() }
+                add(tr(if (cutting) "Move %d here" else "Copy %d here", clip.size), "paste") { paste() }
                 add("New folder", "new-folder") { newFolder() }
                 add("Cancel", "close") { clip = emptyList(); render() }
             }
@@ -940,7 +942,7 @@ open class MainActivity : Activity() {
 
     private fun popup(anchor: View, items: List<Pair<String, () -> Unit>>) {
         val menu = PopupMenu(this, anchor)
-        items.forEachIndexed { i, item -> menu.menu.add(0, i, i, item.first) }
+        items.forEachIndexed { i, item -> menu.menu.add(0, i, i, tr(item.first)) }
         menu.setOnMenuItemClickListener { items[it.itemId].second(); true }
         menu.show()
     }
@@ -950,7 +952,7 @@ open class MainActivity : Activity() {
         items += "Select all" to { selected.addAll(rows.map { it.key }); render() }
         for (name in listOf("name", "size", "date", "type")) {
             val mark = if (sort == name) (if (descending) " ↓" else " ↑") else ""
-            items += "Sort by $name$mark" to {
+            items += (tr("Sort by %s", tr(name)) + mark) to {
                 // Choosing the same column again reverses it.
                 descending = if (sort == name) !descending else name == "size" || name == "date"
                 sort = name
@@ -1040,7 +1042,7 @@ open class MainActivity : Activity() {
         current.generation++
         selected.clear()
         all = found
-        empty.text = "Nothing found"
+        empty.text = tr("Nothing found")
         show(all)
     }
 
@@ -1069,7 +1071,7 @@ open class MainActivity : Activity() {
         work("Moving to the bin", listOf("trash", "--bin", bin.path, "--") + paths, quiet = true) { out ->
             if (out.code == 0) {
                 val names = records(out.text)
-                offerUndo("${names.size} moved to the bin") { work("Restoring", listOf("restore", "--bin", bin.path, "--") + names) }
+                offerUndo(tr("%d moved to the bin", names.size)) { work("Restoring", listOf("restore", "--bin", bin.path, "--") + names) }
                 leaveResults()
             } else {
                 message("Could not delete", out.error)
@@ -1078,7 +1080,7 @@ open class MainActivity : Activity() {
     }
 
     private fun deleteForGood(paths: List<String>) {
-        confirm("Delete ${paths.size} item(s) permanently? This cannot be undone.", "Delete") {
+        confirm(tr("Delete %d item(s) permanently? This cannot be undone.", paths.size), "Delete") {
             selected.clear()
             work("Deleting", listOf("rm", "--") + paths) { leaveResults() }
         }
@@ -1128,7 +1130,7 @@ open class MainActivity : Activity() {
         if (job != null) return toast("Wait for the current task to finish, or cancel it")
         val call = Engine.Call()
         job = call
-        statusText.text = "$heading…"
+        statusText.text = "${tr(heading)}…"
         statusBar.isIndeterminate = true
         status.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1140,7 +1142,7 @@ open class MainActivity : Activity() {
                     if (total > 0) {
                         val part = (done * 1000 / total).toInt().coerceIn(0, 1000)
                         statusBar.progress = part
-                        statusText.text = "$heading… ${part / 10}%"
+                        statusText.text = "${tr(heading)}… ${part / 10}%"
                     }
                 }
             }
@@ -1154,7 +1156,7 @@ open class MainActivity : Activity() {
                 when {
                     call.cancelled && out.code != 0 -> toast("Cancelled")
                     quiet -> then(out)
-                    out.code != 0 -> message("$heading did not finish", detail)
+                    out.code != 0 -> message(tr("%s did not finish", tr(heading)), detail)
                     else -> {
                         then(out)
                         if (report) message(heading, detail.ifEmpty { "Done" })
@@ -1196,13 +1198,13 @@ open class MainActivity : Activity() {
             val dir = e.dir || rest.contains('/')
             val key = prefix + first
             if (dir) found[key] = Row(key, first, true)
-            else found.putIfAbsent(key, Row(key, first, false, e.size, note = if (e.encrypted) "password" else ""))
+            else found.putIfAbsent(key, Row(key, first, false, e.size, note = if (e.encrypted) tr("Password") else ""))
         }
         screen = a
         current.generation++
         selected.clear()
         all = found.values.sortedWith(compareBy({ !it.dir }, { it.name.lowercase() }))
-        empty.text = "Nothing in this archive"
+        empty.text = tr("Nothing in this archive")
         show(all)
     }
 
@@ -1223,7 +1225,7 @@ open class MainActivity : Activity() {
 
     private fun searchInside(file: File, encrypted: Boolean) {
         val text = field("Text to find")
-        form("Search inside ${file.name}", "Search", listOf(text)) {
+        form(tr("Search inside %s", file.name), "Search", listOf(text)) {
             withPassword(encrypted) { secret ->
                 work("Search results", listOf("find", "--", file.path, text.text.toString()), secret, report = true)
             }
@@ -1258,13 +1260,13 @@ open class MainActivity : Activity() {
         val formats = listOf("7z" to "7z (small, opens almost anywhere)", "zip" to "zip (opens everywhere, password)",
             "fzs" to "fzs (fastest, FerroFiles only)", "fzx" to "fzx (smallest, very slow)", "tar.gz" to "tar.gz")
         fun spinner(items: List<String>) = Spinner(this).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, items)
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, items.map { tr(it) })
         }
         val format = spinner(formats.map { it.second })
         val level = spinner(listOf("Normal", "Fast", "Best"))
         val secret = field("Password (zip only, optional)", secret = true)
         val volume = field("Split size, e.g. 100m (optional)")
-        form("Compress ${files.size} item(s)", "Compress", listOf(name, format, level, secret, volume)) {
+        form(tr("Compress %d item(s)", files.size), "Compress", listOf(name, format, level, secret, volume)) {
             val extension = formats[format.selectedItemPosition].first
             if (secret.text.isNotEmpty() && extension != "zip") {
                 toast("A password needs the zip format")
@@ -1279,7 +1281,7 @@ open class MainActivity : Activity() {
             args += listOf("--", out.path)
             args += files.map { it.path }
             selected.clear()
-            work("Compressing", args, secret.text.toString()) { toast("Created ${out.name}") }
+            work("Compressing", args, secret.text.toString()) { toast(tr("Created %s", out.name)) }
         }
     }
 
@@ -1348,20 +1350,20 @@ open class MainActivity : Activity() {
 
     // ------------------------------------------------------------ dialogs
 
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    private fun toast(text: String) = Toast.makeText(this, tr(text), Toast.LENGTH_LONG).show()
 
     private fun message(heading: String, text: String) {
-        if (!isFinishing) AlertDialog.Builder(this).setTitle(heading).setMessage(text).setPositiveButton("OK", null).show()
+        if (!isFinishing) AlertDialog.Builder(this).setTitle(tr(heading)).setMessage(tr(text)).setPositiveButton(tr("OK"), null).show()
     }
 
     private fun confirm(question: String, ok: String, then: () -> Unit) {
-        AlertDialog.Builder(this).setMessage(question)
-            .setPositiveButton(ok) { _, _ -> then() }
-            .setNegativeButton("Cancel", null).show()
+        AlertDialog.Builder(this).setMessage(tr(question))
+            .setPositiveButton(tr(ok)) { _, _ -> then() }
+            .setNegativeButton(tr("Cancel"), null).show()
     }
 
     private fun field(caption: String, value: String = "", secret: Boolean = false) = EditText(this).apply {
-        hint = caption
+        hint = tr(caption)
         setText(value)
         inputType = InputType.TYPE_CLASS_TEXT or
             if (secret) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -1373,9 +1375,9 @@ open class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), 0)
             views.forEach { addView(it) }
         }
-        AlertDialog.Builder(this).setTitle(heading).setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton(ok) { _, _ -> done() }
-            .setNegativeButton("Cancel", null).show()
+        AlertDialog.Builder(this).setTitle(tr(heading)).setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton(tr(ok)) { _, _ -> done() }
+            .setNegativeButton(tr("Cancel"), null).show()
     }
 }
 
